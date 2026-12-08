@@ -3,6 +3,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
 import { getInitialSeedData, type DbSchema } from '../src/lib/seedData.js';
+import { hashPassword, isPasswordHashed } from '../src/lib/auth.js';
 
 dotenv.config();
 
@@ -67,7 +68,9 @@ async function main() {
     users.map((u) => ({
       id: u.id,
       email: String(u.email).toLowerCase().trim(),
-      password_hash: u.passwordHash,
+      password_hash: isPasswordHashed(u.passwordHash)
+        ? u.passwordHash
+        : hashPassword(u.passwordHash),
       full_name: u.fullName,
       business_name: u.businessName || 'Usaha Mandiri',
       business_type: u.businessType || 'Kuliner & Usaha Ritel',

@@ -8,6 +8,9 @@ import type {
 } from '../types/index.js';
 import {
   getInitialSeedData,
+  LEGACY_GMAIL_SEED_EMAILS,
+  NEW_GMAIL_UMKM_USER_IDS,
+  UNTIL_DATE_11_TX_IDS,
   type DbEmailVerification,
   type DbSchema,
   type DbTokenRecord,
@@ -325,7 +328,7 @@ function mapTokenRow(row: any): DbTokenRecord {
   };
 }
 
-// Automatically seeds baseline accounts & sample records into an empty Supabase DB
+// Automatically seeds baseline accounts & sample records into empty or pre-existing Supabase DBs
 async function ensureSupabaseSeeded(): Promise<void> {
   if (!isSupabaseConfigured()) return;
   if (supabaseSeedPromise) return supabaseSeedPromise;
@@ -333,70 +336,174 @@ async function ensureSupabaseSeeded(): Promise<void> {
   supabaseSeedPromise = (async () => {
     try {
       const supabase = getSupabaseClient();
-      const { count, error } = await supabase
+      const { data: existingUsers, error } = await supabase
         .from('users')
-        .select('id', { count: 'exact', head: true });
+        .select('id, email');
 
       if (error) {
         throwIfDbError(error, 'ensureSupabaseSeeded:check');
       }
 
-      if (count !== null && count > 0) {
+      const existingRows = existingUsers || [];
+      const isInitialEmpty = existingRows.length === 0;
+      const existingUserIds = new Set(existingRows.map((r: any) => String(r.id)));
+      const existingEmails = new Set(
+        existingRows.map((r: any) => String(r.email || '').toLowerCase().trim())
+      );
+
+      const seed = withHashedSeedUsers(getInitialSeedData());
+
+      // Upgrade previous business-named seed emails (if present from an earlier build) to the updated 4 personal @gmail.com UMKM accounts
+      const legacyEmailSet = new Set<string>(LEGACY_GMAIL_SEED_EMAILS);
+      const legacyUserRowsToUpgrade = existingRows.filter(
+        (r: any) =>
+          NEW_GMAIL_UMKM_USER_IDS.includes(String(r.id) as any) &&
+          legacyEmailSet.has(String(r.email || '').toLowerCase().trim())
+      );
+      if (legacyUserRowsToUpgrade.length > 0) {
+        const upgradeIds = legacyUserRowsToUpgrade.map((r: any) => String(r.id));
+        await supabase.from('users').delete().in('id', upgradeIds);
+        for (const row of legacyUserRowsToUpgrade) {
+          existingUserIds.delete(String(row.id));
+          existingEmails.delete(String(row.email || '').toLowerCase().trim());
+        }
+      }
+
+      // Insert only seed users that do not conflict with existing ids or emails
+      const missingUsers = seed.users.filter(
+        (u) =>
+          !existingUserIds.has(u.id) &&
+          !existingEmails.has(u.email.toLowerCase().trim())
+      );
+
+      const newlyAddedUserIds = new Set<string>();
+      if (missingUsers.length > 0) {
+        let { error: usersUpsertErr } = await supabase
+          .from('users')
+          .upsert(missingUsers.map((u) => toUserRow(u, true)), {
+            onConflict: 'id',
+            ignoreDuplicates: true,
+          });
+        if (usersUpsertErr && isMissingThemeColumnError(usersUpsertErr)) {
+          const retry = await supabase
+            .from('users')
+            .upsert(missingUsers.map((u) => toUserRow(u, false)), {
+              onConflict: 'id',
+              ignoreDuplicates: true,
+            });
+          usersUpsertErr = retry.error;
+        }
+        if (usersUpsertErr) {
+          throwIfDbError(usersUpsertErr, 'ensureSupabaseSeeded:users');
+        }
+        for (const u of missingUsers) {
+          existingUserIds.add(u.id);
+          newlyAddedUserIds.add(u.id);
+        }
+      }
+
+      const gmailUserIdSet = new Set<string>(NEW_GMAIL_UMKM_USER_IDS);
+      const day11TxIdSet = new Set<string>(UNTIL_DATE_11_TX_IDS);
+
+      if (isInitialEmpty) {
+        if (seed.emailVerifications.length > 0) {
+          const { error: evErr } = await supabase.from('email_verifications').upsert(
+            seed.emailVerifications.map((ev) => ({
+              id: ev.id,
+              email: ev.email,
+              code: ev.code,
+              purpose: ev.purpose,
+              sent_at: ev.sentAt,
+              expires_at: ev.expiresAt,
+              is_used: ev.isUsed,
+            })),
+            { onConflict: 'id', ignoreDuplicates: true }
+          );
+          if (evErr) console.warn('[Supabase Seed email_verifications]', evErr.message);
+        }
+        if (seed.products.length > 0) {
+          const { error: prodErr } = await supabase
+            .from('products')
+            .upsert(seed.products.map(toProductRow), { onConflict: 'id', ignoreDuplicates: true });
+          if (prodErr) console.warn('[Supabase Seed products]', prodErr.message);
+        }
+        if (seed.transactions.length > 0) {
+          const { error: txErr } = await supabase
+            .from('transactions')
+            .upsert(seed.transactions.map(toTransactionRow), {
+              onConflict: 'id',
+              ignoreDuplicates: true,
+            });
+          if (txErr) console.warn('[Supabase Seed transactions]', txErr.message);
+        }
+        if (seed.notifications.length > 0) {
+          const { error: notifErr } = await supabase
+            .from('notifications')
+            .upsert(seed.notifications.map(toNotificationRow), {
+              onConflict: 'id',
+              ignoreDuplicates: true,
+            });
+          if (notifErr) console.warn('[Supabase Seed notifications]', notifErr.message);
+        }
+        if (seed.supportChats.length > 0) {
+          const { error: chatErr } = await supabase
+            .from('support_chats')
+            .upsert(seed.supportChats.map(toSupportChatRow), {
+              onConflict: 'id',
+              ignoreDuplicates: true,
+            });
+          if (chatErr) console.warn('[Supabase Seed support_chats]', chatErr.message);
+        }
         return;
       }
 
-      const seed = withHashedSeedUsers(getInitialSeedData());
-      let { error: usersUpsertErr } = await supabase
-        .from('users')
-        .upsert(seed.users.map((u) => toUserRow(u, true)), { onConflict: 'id' });
-      if (usersUpsertErr && isMissingThemeColumnError(usersUpsertErr)) {
-        const retry = await supabase
-          .from('users')
-          .upsert(seed.users.map((u) => toUserRow(u, false)), { onConflict: 'id' });
-        usersUpsertErr = retry.error;
-      }
-      if (usersUpsertErr) {
-        throwIfDbError(usersUpsertErr, 'ensureSupabaseSeeded:users');
-      }
-
-      if (seed.emailVerifications.length > 0) {
-        const { error: evErr } = await supabase.from('email_verifications').upsert(
-          seed.emailVerifications.map((ev) => ({
-            id: ev.id,
-            email: ev.email,
-            code: ev.code,
-            purpose: ev.purpose,
-            sent_at: ev.sentAt,
-            expires_at: ev.expiresAt,
-            is_used: ev.isUsed,
-          })),
-          { onConflict: 'id' }
-        );
-        if (evErr) console.warn('[Supabase Seed email_verifications]', evErr.message);
-      }
-      if (seed.products.length > 0) {
+      // Database already had users: idempotently sync missing data for new @gmail.com UMKM accounts
+      // and newly added day-9..11 transactions for demo accounts (never overwriting existing data).
+      const candidateProducts = seed.products.filter(
+        (p) =>
+          existingUserIds.has(p.userId) &&
+          (newlyAddedUserIds.has(p.userId) || gmailUserIdSet.has(p.userId))
+      );
+      if (candidateProducts.length > 0) {
         const { error: prodErr } = await supabase
           .from('products')
-          .upsert(seed.products.map(toProductRow), { onConflict: 'id' });
-        if (prodErr) console.warn('[Supabase Seed products]', prodErr.message);
+          .upsert(candidateProducts.map(toProductRow), {
+            onConflict: 'id',
+            ignoreDuplicates: true,
+          });
+        if (prodErr) console.warn('[Supabase Sync products]', prodErr.message);
       }
-      if (seed.transactions.length > 0) {
+
+      const candidateTxs = seed.transactions.filter(
+        (t) =>
+          existingUserIds.has(t.userId) &&
+          (newlyAddedUserIds.has(t.userId) ||
+            gmailUserIdSet.has(t.userId) ||
+            day11TxIdSet.has(t.id))
+      );
+      if (candidateTxs.length > 0) {
         const { error: txErr } = await supabase
           .from('transactions')
-          .upsert(seed.transactions.map(toTransactionRow), { onConflict: 'id' });
-        if (txErr) console.warn('[Supabase Seed transactions]', txErr.message);
+          .upsert(candidateTxs.map(toTransactionRow), {
+            onConflict: 'id',
+            ignoreDuplicates: true,
+          });
+        if (txErr) console.warn('[Supabase Sync transactions]', txErr.message);
       }
-      if (seed.notifications.length > 0) {
+
+      const candidateNotifs = seed.notifications.filter(
+        (n) =>
+          existingUserIds.has(n.userId) &&
+          (newlyAddedUserIds.has(n.userId) || gmailUserIdSet.has(n.userId))
+      );
+      if (candidateNotifs.length > 0) {
         const { error: notifErr } = await supabase
           .from('notifications')
-          .upsert(seed.notifications.map(toNotificationRow), { onConflict: 'id' });
-        if (notifErr) console.warn('[Supabase Seed notifications]', notifErr.message);
-      }
-      if (seed.supportChats.length > 0) {
-        const { error: chatErr } = await supabase
-          .from('support_chats')
-          .upsert(seed.supportChats.map(toSupportChatRow), { onConflict: 'id' });
-        if (chatErr) console.warn('[Supabase Seed support_chats]', chatErr.message);
+          .upsert(candidateNotifs.map(toNotificationRow), {
+            onConflict: 'id',
+            ignoreDuplicates: true,
+          });
+        if (notifErr) console.warn('[Supabase Sync notifications]', notifErr.message);
       }
     } catch (err) {
       supabaseSeedPromise = null;
