@@ -10,7 +10,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { SupportChatThread, User } from '../types';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 interface SupportChatbotWidgetProps {
   user?: User | null;
@@ -48,17 +48,17 @@ export const SupportChatbotWidget: React.FC<SupportChatbotWidgetProps> = ({ user
   const fetchThread = async () => {
     try {
       if (threadId) {
-        const res = await fetch(`/api/chats?threadId=${encodeURIComponent(threadId)}`);
+        const res = await apiFetch(`/api/chats?threadId=${encodeURIComponent(threadId)}`);
         const data = await res.json();
-        if (data.thread) {
+        if (res.ok && data.thread) {
           setThread(data.thread);
           return;
         }
       }
       if (user?.id) {
-        const res = await fetch(`/api/chats?userId=${encodeURIComponent(user.id)}`);
+        const res = await apiFetch(`/api/chats?userId=${encodeURIComponent(user.id)}`);
         const data = await res.json();
-        if (Array.isArray(data.threads) && data.threads.length > 0) {
+        if (res.ok && Array.isArray(data.threads) && data.threads.length > 0) {
           setThread(data.threads[0]);
           setThreadId(data.threads[0].id);
           localStorage.setItem(THREAD_STORAGE_KEY, data.threads[0].id);
@@ -87,7 +87,7 @@ export const SupportChatbotWidget: React.FC<SupportChatbotWidgetProps> = ({ user
     setSending(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/chats/send', {
+      const res = await apiFetch('/api/chats/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

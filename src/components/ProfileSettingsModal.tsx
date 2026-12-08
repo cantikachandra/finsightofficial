@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { User } from '../types';
 import { checkPasswordStrength } from '../utils/password';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 interface ProfileSettingsModalProps {
   isOpen: boolean;
@@ -88,7 +89,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
 
     setSaving(true);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(user.id)}/profile`, {
+      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/profile`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -100,7 +101,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           themePreference: theme,
         }),
       });
-      const data = await res.json();
+      const data = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || 'Gagal menyimpan perubahan biodata.');
       }
@@ -140,7 +141,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
 
     setSaving(true);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(user.id)}/change-password`, {
+      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/change-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -149,7 +150,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           confirmNewPassword,
         }),
       });
-      const data = await res.json();
+      const data = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || 'Gagal mengubah kata sandi.');
       }
@@ -174,12 +175,12 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
         : 'Mode Terang aktif dan disimpan ke preferensi profil Anda.'
     );
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(user.id)}/profile`, {
+      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/profile`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ themePreference: nextTheme }),
       });
-      const data = await res.json();
+      const data = await parseApiResponse(res);
       if (res.ok && data.user) {
         onUserUpdated(data.user);
       }

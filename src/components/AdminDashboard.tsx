@@ -5,9 +5,6 @@ import {
   FileSpreadsheet,
   MessageSquare,
   Search,
-  Eye,
-  EyeOff,
-  Copy,
   Check,
   Send,
   RefreshCw,
@@ -15,12 +12,13 @@ import {
   Store,
   CheckCircle2,
   AlertCircle,
+  Lock,
 } from 'lucide-react';
 import { AdminUserFinancialSummary, SupportChatThread, User } from '../types';
 import { formatRupiah } from '../utils/exportReport';
 import { checkPasswordStrength } from '../utils/password';
 import { FundingReadyReportModal } from './FundingReadyReportModal';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 interface AdminDashboardProps {
   adminUser: User;
@@ -36,10 +34,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
-  // Accounts Search & Password visibility
+  // Accounts Search
   const [searchQuery, setSearchQuery] = useState('');
-  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Direct Password Reset inline modal state
   const [resetTarget, setResetTarget] = useState<User | null>(null);
@@ -58,7 +54,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
     if (!silent) setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/admin/overview?adminId=${encodeURIComponent(adminUser.id)}`);
+      const res = await apiFetch(`/api/admin/overview?adminId=${encodeURIComponent(adminUser.id)}`);
       const data = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || 'Gagal memuat data Admin.');
@@ -95,17 +91,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
     );
   }, [users, searchQuery]);
 
-  const toggleRevealPassword = (userId: string) => {
-    setRevealedIds((prev) => ({ ...prev, [userId]: !prev[userId] }));
-  };
-
-  const copyPassword = (userId: string, pass?: string) => {
-    if (!pass) return;
-    navigator.clipboard?.writeText(pass);
-    setCopiedId(userId);
-    setTimeout(() => setCopiedId(null), 1500);
-  };
-
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!resetTarget) return;
@@ -121,7 +106,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
     setErrorMsg(null);
     setActionMsg(null);
     try {
-      const res = await fetch('/api/admin/reset-user-password', {
+      const res = await apiFetch('/api/admin/reset-user-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -165,7 +150,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
     setSendingReply(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/admin/chats/reply', {
+      const res = await apiFetch('/api/admin/chats/reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -350,13 +335,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
                   <th className="py-3 px-4">Usaha UMKM</th>
                   <th className="py-3 px-4">Email</th>
                   <th className="py-3 px-4">Nomor HP</th>
-                  <th className="py-3 px-4">Kata Sandi Tersimpan</th>
+                  <th className="py-3 px-4">Keamanan Sandi</th>
                   <th className="py-3 px-4 text-right">Aksi Admin</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredUsers.map((u) => {
-                  const revealed = Boolean(revealedIds[u.id]);
                   const summary = userSummaries.find((s) => s.user.id === u.id);
                   return (
                     <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50">
@@ -370,31 +354,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
                       <td className="py-3 px-4 font-mono text-[11px] text-blue-800 dark:text-blue-400">{u.email}</td>
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-700 dark:text-slate-300">{u.phone}</td>
                       <td className="py-3 px-4">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-xs bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-lg text-slate-900 dark:text-slate-100 min-w-[110px]">
-                            {revealed ? u.passwordHash || '-' : '••••••••'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => toggleRevealPassword(u.id)}
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
-                            title={revealed ? 'Sembunyikan' : 'Tampilkan Password'}
-                          >
-                            {revealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => copyPassword(u.id, u.passwordHash)}
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
-                            title="Salin Kata Sandi"
-                          >
-                            {copiedId === u.id ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-600" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                        </div>
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-lg text-emerald-700 dark:text-emerald-300">
+                          <Lock className="w-3 h-3" />
+                          <span>Terenkripsi (scrypt)</span>
+                        </span>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">

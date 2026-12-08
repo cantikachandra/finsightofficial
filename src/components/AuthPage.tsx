@@ -20,14 +20,14 @@ import {
 import { User } from '../types';
 import { SupportChatbotWidget } from './SupportChatbotWidget';
 import { checkPasswordStrength } from '../utils/password';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 // Official FinSight Logo & Real Authentic Financial Photography
 import finSightLogo from '/assets/aistudio/Logo_FinSight_Biru_Mengilap_c4e93b1f.png';
 import realFinancePhoto from '../assets/images/real_financial_charts.jpg';
 
 interface AuthPageProps {
-  onLoginSuccess: (user: User) => void;
+  onLoginSuccess: (user: User, token?: string) => void;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
 }
@@ -93,7 +93,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -107,7 +107,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         throw new Error(data.error || 'Gagal masuk. Periksa kembali email dan kata sandi Anda.');
       }
 
-      onLoginSuccess(data.user);
+      onLoginSuccess(data.user, data.token);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -148,7 +148,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await apiFetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -166,8 +166,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         throw new Error(data.error || 'Pendaftaran gagal.');
       }
 
-      // Successful registration: langsung login dengan user yang baru dibuat!
-      onLoginSuccess(data.user);
+      // Successful registration: langsung login dengan user dan token yang baru dibuat!
+      onLoginSuccess(data.user, data.token);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -188,7 +188,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/forgot-password', {
+      const res = await apiFetch('/api/auth/forgot-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: forgotEmail.trim() }),
@@ -238,7 +238,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/reset-password', {
+      const res = await apiFetch('/api/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

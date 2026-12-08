@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Package, Plus, Trash2, X, Check, Pencil } from 'lucide-react';
 import { ProductItem } from '../types';
 import { formatRupiah } from '../utils/exportReport';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 interface ProductCatalogModalProps {
   isOpen: boolean;
@@ -91,7 +91,7 @@ export const ProductCatalogModal: React.FC<ProductCatalogModalProps> = ({
         unit: unit.trim() || 'Pcs',
       };
 
-      const res = await fetch(
+      const res = await apiFetch(
         editingId ? `/api/products/${encodeURIComponent(editingId)}` : '/api/products',
         {
           method: editingId ? 'PUT' : 'POST',
@@ -118,7 +118,7 @@ export const ProductCatalogModal: React.FC<ProductCatalogModalProps> = ({
     setDeletingId(id);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/products/${encodeURIComponent(id)}`, {
+      const res = await apiFetch(`/api/products/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       const data = await parseApiResponse(res);

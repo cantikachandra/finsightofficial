@@ -3,6 +3,7 @@ import { PlusCircle, X, ArrowUpRight, ArrowDownRight, Check, AlertCircle } from 
 import { TransactionCategory, TransactionType } from '../types';
 import { playIncomeSound, playExpenseSound, sendBrowserNotification } from '../utils/notification';
 import { formatRupiah } from '../utils/exportReport';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 interface TransactionModalProps {
   isOpen: boolean;
@@ -63,7 +64,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/transactions', {
+      const res = await apiFetch('/api/transactions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -79,7 +80,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const data = await parseApiResponse(res);
       if (!res.ok) throw new Error(data.error || 'Gagal mencatat transaksi');
 
       if (type === 'income') {

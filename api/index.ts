@@ -6,9 +6,16 @@ export default function handler(
   res: ServerResponse
 ) {
   return new Promise<void>((resolve) => {
-    const finish = () => resolve();
-    res.on('finish', finish);
-    res.on('close', finish);
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+
+    res.once('finish', finish);
+    res.once('close', finish);
 
     try {
       const parsedUrl = new URL(req.url || '/', 'http://localhost');
@@ -19,7 +26,7 @@ export default function handler(
       if (vercelPath !== null) {
         parsedUrl.searchParams.delete('__vercel_path');
         const qs = parsedUrl.searchParams.toString();
-        const cleanSubpath = vercelPath.replace(/^\/+/, '');
+        const cleanSubpath = vercelPath.replace(/^\/+|\/+$/g, '');
         req.url = cleanSubpath
           ? `/api/${cleanSubpath}${qs ? `?${qs}` : ''}`
           : `/api${qs ? `?${qs}` : ''}`;
@@ -38,7 +45,7 @@ export default function handler(
           })
         );
       }
-      resolve();
+      finish();
     }
   });
 }

@@ -20,7 +20,7 @@ import {
 import { TransactionCategory, TransactionType } from '../types';
 import { playExpenseSound, playIncomeSound, sendBrowserNotification } from '../utils/notification';
 import { formatRupiah } from '../utils/exportReport';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
 import { runLocalReceiptOcr, warmUpLocalOcrWorker } from '../utils/localOcr';
 
 interface OCRScannerModalProps {
@@ -450,7 +450,7 @@ export const OCRScannerModal: React.FC<OCRScannerModalProps> = ({
     setSaving(true);
     setScanError(null);
     try {
-      const res = await fetch('/api/transactions', {
+      const res = await apiFetch('/api/transactions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

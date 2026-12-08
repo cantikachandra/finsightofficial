@@ -1,27 +1,30 @@
 import React from 'react';
-import { AnalysisPeriod, HealthMetric } from '../types';
+import { HealthMetric, TimelineFilter } from '../types';
 import { ShieldCheck, TrendingUp, Calendar, CreditCard, Award, Clock } from 'lucide-react';
 import confetti from 'canvas-confetti';
+import { TimelineCalendarPicker } from './TimelineCalendarPicker';
+import { createPresetTimeline } from '../utils/timeline';
 
 interface TrafficLightCardProps {
   health: HealthMetric | null;
-  selectedPeriod?: AnalysisPeriod;
-  onChangePeriod?: (period: AnalysisPeriod) => void;
+  timeline: TimelineFilter;
+  onChangeTimeline: (timeline: TimelineFilter) => void;
   periodLoading?: boolean;
   onOpenFundingModal: () => void;
 }
 
-const PERIOD_OPTIONS: Array<{ key: AnalysisPeriod; label: string; sub: string }> = [
-  { key: '1m', label: '1 Bulan', sub: '30 Hari' },
-  { key: '3m', label: 'Triwulan', sub: '3 Bulan' },
-  { key: '6m', label: 'Setengah Tahun', sub: '6 Bulan' },
-  { key: '1y', label: '1 Tahun', sub: '12 Bulan' },
+const PERIOD_OPTIONS: Array<{ key: '7d' | '1m' | '3m' | '6m' | '1y'; label: string }> = [
+  { key: '7d', label: '7 Hari' },
+  { key: '1m', label: '1 Bulan' },
+  { key: '3m', label: '3 Bulan' },
+  { key: '6m', label: '6 Bulan' },
+  { key: '1y', label: '1 Tahun' },
 ];
 
 export const TrafficLightCard: React.FC<TrafficLightCardProps> = ({
   health,
-  selectedPeriod = '1m',
-  onChangePeriod,
+  timeline,
+  onChangeTimeline,
   periodLoading = false,
   onOpenFundingModal,
 }) => {
@@ -30,7 +33,6 @@ export const TrafficLightCard: React.FC<TrafficLightCardProps> = ({
   const isGreen = health.status === 'hijau';
   const isYellow = health.status === 'kuning';
   const isRed = health.status === 'merah';
-  const activePeriod = health.period || selectedPeriod;
 
   const triggerConfetti = () => {
     confetti({
@@ -42,48 +44,47 @@ export const TrafficLightCard: React.FC<TrafficLightCardProps> = ({
 
   return (
     <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
-      {/* Period Selector Bar */}
-      {onChangePeriod && (
-        <div className="px-6 py-3 bg-slate-50/90 dark:bg-slate-800/70 border-b border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-            <Clock className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-            <span>Kurun Waktu Deteksi &amp; Analisis Keuangan:</span>
-            {typeof health.transactionCount === 'number' && (
-              <span className="text-[11px] font-mono font-semibold text-slate-500 dark:text-slate-400">
-                ({health.transactionCount} transaksi)
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {PERIOD_OPTIONS.map((opt) => {
-              const isSelected = activePeriod === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  disabled={periodLoading}
-                  onClick={() => onChangePeriod(opt.key)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                    isSelected
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-blue-400 hover:text-blue-700 dark:hover:text-blue-300'
-                  }`}
-                >
-                  <span>{opt.label}</span>
-                  <span
-                    className={`text-[10px] font-normal ${
-                      isSelected ? 'text-blue-100' : 'text-slate-400'
-                    }`}
-                  >
-                    ({opt.sub})
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+      {/* Timeline & Calendar Selector Bar */}
+      <div className="px-6 py-3 bg-slate-50/90 dark:bg-slate-800/70 border-b border-slate-200/80 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
+          <Clock className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+          <span>Timeline Analisis &amp; Unduh Laporan:</span>
+          {typeof health.transactionCount === 'number' && (
+            <span className="text-[11px] font-mono font-semibold text-slate-500 dark:text-slate-400">
+              ({health.transactionCount} transaksi)
+            </span>
+          )}
         </div>
-      )}
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {PERIOD_OPTIONS.map((opt) => {
+            const isSelected = timeline.mode === 'preset' && timeline.preset === opt.key;
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                disabled={periodLoading}
+                onClick={() => onChangeTimeline(createPresetTimeline(opt.key))}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  isSelected
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-blue-400 hover:text-blue-700 dark:hover:text-blue-300'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+
+          <TimelineCalendarPicker
+            value={timeline}
+            onChange={onChangeTimeline}
+            disabled={periodLoading}
+            compact
+            align="right"
+          />
+        </div>
+      </div>
 
       {/* Top Banner */}
       <div

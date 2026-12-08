@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { Transaction, HealthMetric, User, IncomeStatement, BalanceSheet } from '../types';
+import { Transaction, HealthMetric, User, IncomeStatement, BalanceSheet, TimelineFilter } from '../types';
 import { buildGeneralLedger } from './generalLedger';
 
 /**
@@ -59,7 +59,8 @@ export async function downloadExcelReport(
   user: User,
   health: HealthMetric | null,
   incomeStatement?: IncomeStatement | null,
-  balanceSheet?: BalanceSheet | null
+  balanceSheet?: BalanceSheet | null,
+  timeline?: TimelineFilter | null
 ) {
   const businessName = user.businessName || 'Usaha Mandiri (Anonymous)';
   const ownerName = user.fullName || 'Anonymous';
@@ -68,6 +69,7 @@ export async function downloadExcelReport(
     month: 'long',
     year: 'numeric',
   });
+  const timelineLabel = timeline?.label || health?.periodLabel || currentDate;
 
   // 1. Sort transactions chronologically
   const sortedTxs = [...transactions].sort(
@@ -219,8 +221,8 @@ export async function downloadExcelReport(
   // Metadata Card
   const metaRows = [
     ['Nama Usaha:', businessName, '', 'ID Pembukuan:', user.id.slice(0, 12).toUpperCase()],
-    ['Pemilik Akun:', ownerName, '', 'Tanggal Cetak:', currentDate],
-    ['Kategori Usaha:', user.businessType || 'Kuliner & Usaha Ritel', '', 'Status Skor KUR:', `${health?.score || 86}/100 - ${(health?.status || 'hijau').toUpperCase()}`],
+    ['Pemilik Akun:', ownerName, '', 'Timeline Laporan:', timelineLabel],
+    ['Tanggal Unduh:', currentDate, '', 'Status Skor KUR:', `${health?.score || 86}/100 - ${(health?.status || 'hijau').toUpperCase()}`],
   ];
 
   metaRows.forEach((row) => {
@@ -724,7 +726,7 @@ export async function downloadExcelReport(
   r3++;
 
   ws3.mergeCells(`A${r3}:F${r3}`);
-  ws3.getCell(`A${r3}`).value = `${businessName} | Pemilik: ${ownerName} | Periode: ${currentDate}`;
+  ws3.getCell(`A${r3}`).value = `${businessName} | Pemilik: ${ownerName} | Timeline: ${timelineLabel}`;
   ws3.getCell(`A${r3}`).font = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
   ws3.getCell(`A${r3}`).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.accentBg } };
   ws3.getCell(`A${r3}`).alignment = { horizontal: 'center', vertical: 'middle' };
@@ -966,7 +968,13 @@ export async function downloadExcelReport(
   link.href = url;
   const sanitizedName = businessName.replace(/[^a-zA-Z0-9]/g, '_');
   const dateStr = new Date().toISOString().slice(0, 10);
-  link.download = `FinSight_Laporan_Keuangan_${sanitizedName}_${dateStr}.xlsx`;
+  const periodTag =
+    timeline?.startDate && timeline?.endDate
+      ? `${timeline.startDate}_sd_${timeline.endDate}`
+      : timeline?.preset === 'all'
+      ? 'Semua_Waktu'
+      : dateStr;
+  link.download = `FinSight_Laporan_Keuangan_${sanitizedName}_${periodTag}.xlsx`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

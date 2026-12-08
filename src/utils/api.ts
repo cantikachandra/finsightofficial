@@ -1,3 +1,28 @@
+let inMemoryAuthToken: string | null = null;
+
+export function setAuthToken(token: string | null | undefined) {
+  inMemoryAuthToken = token ? String(token) : null;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+export function clearAuthToken() {
+  inMemoryAuthToken = null;
+}
+
+export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  if (inMemoryAuthToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
+  }
+  return fetch(input, {
+    ...init,
+    headers,
+  });
+}
+
 export async function parseApiResponse<T = any>(res: Response): Promise<T> {
   const contentType = res.headers.get('content-type') || '';
   const text = await res.text();

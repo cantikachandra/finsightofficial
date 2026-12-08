@@ -1,8 +1,9 @@
 import React, { useRef, useState } from 'react';
-import { Transaction, HealthMetric, User } from '../types';
+import { Transaction, HealthMetric, User, TimelineFilter } from '../types';
 import { Download, Printer, CheckCircle2, ShieldCheck, X, FileSpreadsheet, Building2, Calendar, TrendingUp, DollarSign, Wallet, Scale, BookOpen, Layers } from 'lucide-react';
 import { downloadCsvReport, formatRupiah } from '../utils/exportReport';
 import { buildGeneralLedger } from '../utils/generalLedger';
+import { TimelineCalendarPicker } from './TimelineCalendarPicker';
 import finSightLogo from '/assets/aistudio/Logo_FinSight_Biru_Mengilap_c4e93b1f.png';
 
 interface FundingReadyReportModalProps {
@@ -11,6 +12,8 @@ interface FundingReadyReportModalProps {
   transactions: Transaction[];
   user: User;
   health: HealthMetric | null;
+  timeline?: TimelineFilter | null;
+  onChangeTimeline?: (timeline: TimelineFilter) => void;
 }
 
 export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = ({
@@ -19,10 +22,17 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
   transactions,
   user,
   health,
+  timeline,
+  onChangeTimeline,
 }) => {
   const printRef = useRef<HTMLDivElement>(null);
   const [activeReportTab, setActiveReportTab] = useState<'all' | 'pnl' | 'balance_sheet' | 'daily_ledger' | 'general_ledger'>('all');
   const [selectedGlAccount, setSelectedGlAccount] = useState<string>('all');
+
+  const activeTimelineLabel =
+    timeline?.label ||
+    health?.periodLabel ||
+    new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
 
 
   if (!isOpen) return null;
@@ -133,7 +143,7 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
   };
 
   const handleDownloadCsv = () => {
-    downloadCsvReport(transactions, user, health);
+    downloadCsvReport(transactions, user, health, null, null, timeline);
   };
 
   return (
@@ -177,9 +187,10 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
           </div>
         </div>
 
-        {/* Report Sub-Tabs (Hidden on Print) */}
-        <div className="no-print bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 px-6 py-2 flex items-center gap-2 overflow-x-auto text-xs shrink-0">
-          <span className="text-slate-500 dark:text-slate-400 font-semibold text-[11px] mr-1">Tampilan Tabel:</span>
+        {/* Report Sub-Tabs & Timeline Picker (Hidden on Print) */}
+        <div className="no-print bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <div className="flex items-center gap-2 overflow-x-auto">
+            <span className="text-slate-500 dark:text-slate-400 font-semibold text-[11px] mr-1">Tampilan Tabel:</span>
           <button
             onClick={() => setActiveReportTab('all')}
             className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer whitespace-nowrap ${
@@ -231,6 +242,19 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
             <BookOpen className="w-3.5 h-3.5" />
             4. Buku Besar &amp; Neraca Saldo
           </button>
+          </div>
+
+          {timeline && onChangeTimeline && (
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Timeline:</span>
+              <TimelineCalendarPicker
+                value={timeline}
+                onChange={onChangeTimeline}
+                compact
+                align="right"
+              />
+            </div>
+          )}
         </div>
 
         {/* PRINTABLE OFFICIAL FINANCIAL REPORT CONTAINER (Always crisp white paper for bank printout) */}
@@ -262,7 +286,7 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
               <div className="text-slate-500">Kategori: {user.businessType || 'Kuliner & Usaha Ritel'} | {user.city || 'Indonesia'}</div>
               <div className="text-slate-600 font-mono text-[11px]">ID Pembukuan: FS-{user.id.slice(0, 8).toUpperCase()}</div>
               <div className="text-blue-700 font-semibold text-[10px]">
-                Periode: {new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })}
+                Periode: {activeTimelineLabel} ({transactions.length} transaksi)
               </div>
             </div>
           </div>
@@ -309,7 +333,7 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
                   </div>
                   <h3 className="font-bold text-base text-slate-900">Laporan Laba Rugi Operasional (Income Statement)</h3>
                 </div>
-                <span className="text-xs text-slate-500 font-semibold">Periode: 30 Hari Terakhir</span>
+                <span className="text-xs text-slate-500 font-semibold">Periode: {activeTimelineLabel}</span>
               </div>
 
               <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white shadow-2xs">

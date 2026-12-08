@@ -2,12 +2,12 @@ import React, { useState } from 'react';
 import { Mail, Lock, User as UserIcon, Store, MapPin, Phone, ArrowRight, ShieldCheck, AlertCircle, X, CheckCircle2, Sparkles, RefreshCw } from 'lucide-react';
 import { User } from '../types';
 import { checkPasswordStrength } from '../utils/password';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
 
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onLoginSuccess: (user: User) => void;
+  onLoginSuccess: (user: User, token?: string) => void;
   initialMode?: 'login' | 'register';
 }
 
@@ -49,7 +49,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await apiFetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -66,6 +66,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const data = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || 'Pendaftaran gagal');
+      }
+
+      if (data.user && !data.autoCode) {
+        onLoginSuccess(data.user, data.token);
+        onClose();
+        return;
       }
 
       setSuccessMsg(`Kode verifikasi dikirim dari akun ${data.senderEmail || 'finsight.offc@gmail.com'} ke ${email}.`);
@@ -96,7 +102,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/verify-email', {
+      const res = await apiFetch('/api/auth/verify-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -110,7 +116,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         throw new Error(data.error || 'Kode verifikasi tidak cocok.');
       }
 
-      onLoginSuccess(data.user);
+      onLoginSuccess(data.user, data.token);
       onClose();
     } catch (err: any) {
       setError(err.message);
@@ -124,7 +130,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/resend-code', {
+      const res = await apiFetch('/api/auth/resend-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email }),
@@ -151,7 +157,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
@@ -162,7 +168,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         throw new Error(data.error || 'Email atau password salah.');
       }
 
-      onLoginSuccess(data.user);
+      onLoginSuccess(data.user, data.token);
       onClose();
     } catch (err: any) {
       setError(err.message);

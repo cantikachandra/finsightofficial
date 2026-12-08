@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { User, NotificationItem, HealthMetric } from '../types';
 import { requestNotificationPermission, playAlertSound } from '../utils/notification';
+import { apiFetch } from '../utils/api';
 
 interface NavbarProps {
   user: User | null;
@@ -52,6 +53,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 }) => {
   const [notifDropdownOpen, setNotifDropdownOpen] = useState(false);
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
+  const [confirmResetDemo, setConfirmResetDemo] = useState(false);
   const [notifGranted, setNotifGranted] = useState(
     typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted'
   );
@@ -69,7 +71,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const handleSendDailySummary = async () => {
     try {
-      const res = await fetch('/api/notifications/daily-summary', {
+      const res = await apiFetch('/api/notifications/daily-summary', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: user?.id }),
@@ -85,9 +87,15 @@ export const Navbar: React.FC<NavbarProps> = ({
   };
 
   const handleResetData = async () => {
-    if (confirm('Reset seluruh data transaksi ke setelan awal default?')) {
-      await fetch('/api/reset-demo', { method: 'POST' });
-      onRefreshData();
+    try {
+      const res = await apiFetch('/api/reset-demo', { method: 'POST' });
+      if (res.ok) {
+        setConfirmResetDemo(false);
+        setUserDropdownOpen(false);
+        onRefreshData();
+      }
+    } catch (e) {
+      console.error(e);
     }
   };
 
@@ -328,17 +336,38 @@ export const Navbar: React.FC<NavbarProps> = ({
                               Laporan Siap Pinjam KUR
                             </button>
 
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setUserDropdownOpen(false);
-                                handleResetData();
-                              }}
-                              className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium flex items-center gap-2 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                              Reset Data Contoh
-                            </button>
+                            {confirmResetDemo ? (
+                              <div className="px-2 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 space-y-1.5">
+                                <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                  Reset transaksi ke awal?
+                                </p>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={handleResetData}
+                                    className="px-2 py-1 rounded bg-amber-600 text-white text-[10px] font-bold hover:bg-amber-700 cursor-pointer"
+                                  >
+                                    Ya, Reset
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmResetDemo(false)}
+                                    className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmResetDemo(true)}
+                                className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium flex items-center gap-2 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                Reset Data Contoh
+                              </button>
+                            )}
                           </>
                         )}
                       </div>

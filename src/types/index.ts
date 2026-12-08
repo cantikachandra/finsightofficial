@@ -9,7 +9,6 @@ export interface User {
   isVerified: boolean;
   role: 'owner' | 'staff' | 'admin';
   createdAt: string;
-  passwordHash?: string; // Disertakan khusus pada tampilan database Admin
   themePreference?: 'light' | 'dark';
 }
 
@@ -77,7 +76,33 @@ export interface NotificationItem {
   createdAt: string;
 }
 
-export type AnalysisPeriod = '1m' | '3m' | '6m' | '1y';
+export type AnalysisPeriod = '7d' | '1m' | '3m' | '6m' | '1y' | 'all' | 'custom';
+
+export interface TimelineFilter {
+  mode: 'preset' | 'month' | 'custom';
+  preset?: '7d' | '1m' | '3m' | '6m' | '1y' | 'all';
+  startDate?: string; // YYYY-MM-DD
+  endDate?: string;   // YYYY-MM-DD
+  month?: number;     // 1-12
+  year?: number;
+  label: string;
+}
+
+export interface ReceiptPayload {
+  referenceNo: string;
+  date: string;
+  time?: string;
+  description: string;
+  category?: string;
+  type: TransactionType;
+  paymentMethod: string;
+  total: number;
+  cashReceived?: number;
+  change?: number;
+  notes?: string;
+  source?: string;
+  items?: TransactionItem[];
+}
 
 export type HealthStatus = 'hijau' | 'kuning' | 'merah';
 
@@ -105,6 +130,8 @@ export interface HealthMetric {
   period?: AnalysisPeriod;
   periodLabel?: string;
   periodDays?: number;
+  periodStartDate?: string;
+  periodEndDate?: string;
   transactionCount?: number;
   periodIncome?: number;
   periodExpense?: number;

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   Camera,
@@ -23,6 +23,7 @@ import {
   PlusCircle,
   FileText,
   Scale,
+  Calendar,
 } from 'lucide-react';
 import { buildGeneralLedger } from './utils/generalLedger';
 
@@ -33,7 +34,8 @@ import {
   NotificationItem,
   HealthMetric,
   CashflowForecast,
-  AnalysisPeriod,
+  TimelineFilter,
+  ReceiptPayload,
 } from './types';
 
 import { Navbar } from './components/Navbar';
@@ -49,7 +51,16 @@ import { CashierPOSView } from './components/CashierPOSView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ProfileSettingsModal } from './components/ProfileSettingsModal';
 import { SupportChatbotWidget } from './components/SupportChatbotWidget';
+import { ReceiptPrintModal } from './components/ReceiptPrintModal';
+import { TimelineCalendarPicker } from './components/TimelineCalendarPicker';
 import { downloadCsvReport, formatRupiah } from './utils/exportReport';
+import { transactionToReceiptPayload } from './utils/thermalPrint';
+import { apiFetch, clearAuthToken, setAuthToken } from './utils/api';
+import {
+  buildSummaryQueryFromTimeline,
+  createPresetTimeline,
+  filterTransactionsByTimeline,
+} from './utils/timeline';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -71,17 +82,19 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<
     'dashboard' | 'pos' | 'ledger' | 'ocr' | 'reports' | 'products'
   >('dashboard');
-  const [analysisPeriod, setAnalysisPeriod] = useState<AnalysisPeriod>('1m');
+  const [timeline, setTimeline] = useState<TimelineFilter>(() => createPresetTimeline('1m'));
   const [periodLoading, setPeriodLoading] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  // Modals
+  // Modals & Receipt Printing
   const [isScanModalOpen, setIsScanModalOpen] = useState(false);
   const [isTxModalOpen, setIsTxModalOpen] = useState(false);
   const [isFundingModalOpen, setIsFundingModalOpen] = useState(false);
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [receiptToPrint, setReceiptToPrint] = useState<ReceiptPayload | null>(null);
+  const [confirmDeleteTxId, setConfirmDeleteTxId] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -93,20 +106,18 @@ export default function App() {
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'all' | 'income' | 'expense'>('all');
   const [ledgerCategoryFilter, setLedgerCategoryFilter] = useState<string>('all');
 
-  const fetchData = async (userId?: string, periodOverride?: AnalysisPeriod) => {
+  const fetchData = async (userId?: string, timelineOverride?: TimelineFilter) => {
     const targetUserId = userId || currentUser?.id;
     if (!targetUserId) return;
-    const targetPeriod = periodOverride || analysisPeriod;
+    const targetTimeline = timelineOverride || timeline;
 
     try {
       setLoading(true);
       const [txRes, prodRes, notifRes, reportRes] = await Promise.all([
-        fetch(`/api/transactions?userId=${encodeURIComponent(targetUserId)}`),
-        fetch(`/api/products?userId=${encodeURIComponent(targetUserId)}`),
-        fetch(`/api/notifications?userId=${encodeURIComponent(targetUserId)}`),
-        fetch(
-          `/api/reports/summary?userId=${encodeURIComponent(targetUserId)}&period=${encodeURIComponent(targetPeriod)}`
-        ),
+        apiFetch(`/api/transactions?userId=${encodeURIComponent(targetUserId)}`),
+        apiFetch(`/api/products?userId=${encodeURIComponent(targetUserId)}`),
+        apiFetch(`/api/notifications?userId=${encodeURIComponent(targetUserId)}`),
+        apiFetch(buildSummaryQueryFromTimeline(targetUserId, targetTimeline)),
       ]);
 
       const [txData, prodData, notifData, reportData] = await Promise.all([
@@ -116,10 +127,10 @@ export default function App() {
         reportRes.json(),
       ]);
 
-      if (txData.transactions) setTransactions(txData.transactions);
-      if (prodData.products) setProducts(prodData.products);
-      if (notifData.notifications) setNotifications(notifData.notifications);
-      if (reportData.health) {
+      if (txRes.ok && txData.transactions) setTransactions(txData.transactions);
+      if (prodRes.ok && prodData.products) setProducts(prodData.products);
+      if (notifRes.ok && notifData.notifications) setNotifications(notifData.notifications);
+      if (reportRes.ok && reportData.health) {
         setHealth(reportData.health);
         setForecast(reportData.health.forecast);
       }
@@ -130,33 +141,32 @@ export default function App() {
     }
   };
 
-  const handleChangePeriod = async (nextPeriod: AnalysisPeriod) => {
-    setAnalysisPeriod(nextPeriod);
+  const handleChangeTimeline = async (nextTimeline: TimelineFilter) => {
+    setTimeline(nextTimeline);
     if (!currentUser?.id) return;
     try {
       setPeriodLoading(true);
-      const res = await fetch(
-        `/api/reports/summary?userId=${encodeURIComponent(currentUser.id)}&period=${encodeURIComponent(nextPeriod)}`
-      );
+      const res = await apiFetch(buildSummaryQueryFromTimeline(currentUser.id, nextTimeline));
       const data = await res.json();
-      if (data.health) {
+      if (res.ok && data.health) {
         setHealth(data.health);
         setForecast(data.health.forecast);
       }
     } catch (err) {
-      console.error('Failed to switch analysis period', err);
+      console.error('Failed to switch analysis timeline', err);
     } finally {
       setPeriodLoading(false);
     }
   };
 
   useEffect(() => {
+    localStorage.removeItem('finsight_user');
     const params = new URLSearchParams(window.location.search);
     const magicToken = params.get('magic_token');
     const email = params.get('email');
 
     if (magicToken) {
-      fetch('/api/auth/verify-magic-token', {
+      apiFetch('/api/auth/verify-magic-token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: magicToken, email }),
@@ -164,26 +174,26 @@ export default function App() {
         .then((res) => res.json())
         .then((data) => {
           if (data.success && data.user) {
-            handleLoginSuccess(data.user);
+            handleLoginSuccess(data.user, data.token);
             window.history.replaceState({}, document.title, window.location.pathname);
           } else {
-            localStorage.removeItem('finsight_user');
+            clearAuthToken();
             setCurrentUser(null);
           }
         })
         .catch(() => {
-          localStorage.removeItem('finsight_user');
+          clearAuthToken();
           setCurrentUser(null);
         });
     } else {
-      localStorage.removeItem('finsight_user');
+      clearAuthToken();
       setCurrentUser(null);
     }
   }, []);
 
-  const handleLoginSuccess = (user: User) => {
+  const handleLoginSuccess = (user: User, token?: string) => {
+    setAuthToken(token || null);
     setCurrentUser(user);
-    localStorage.setItem('finsight_user', JSON.stringify(user));
     if (user.themePreference === 'dark' || user.themePreference === 'light') {
       setTheme(user.themePreference);
     }
@@ -199,21 +209,25 @@ export default function App() {
 
   const handleUserUpdated = (updatedUser: User) => {
     setCurrentUser(updatedUser);
-    localStorage.setItem('finsight_user', JSON.stringify(updatedUser));
     if (updatedUser.themePreference === 'dark' || updatedUser.themePreference === 'light') {
       setTheme(updatedUser.themePreference);
     }
   };
 
   const handleLogout = () => {
-    localStorage.removeItem('finsight_user');
+    clearAuthToken();
     setIsProfileModalOpen(false);
+    setTransactions([]);
+    setProducts([]);
+    setNotifications([]);
+    setHealth(null);
+    setForecast(null);
     setCurrentUser(null);
   };
 
   const handleMarkNotificationRead = async (id?: string) => {
     try {
-      await fetch('/api/notifications/mark-read', {
+      await apiFetch('/api/notifications/mark-read', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser?.id, notifId: id }),
@@ -231,16 +245,23 @@ export default function App() {
   };
 
   const handleDeleteTransaction = async (id: string) => {
-    if (!confirm('Hapus transaksi ini dari buku kas?')) return;
     try {
-      await fetch(`/api/transactions/${id}`, { method: 'DELETE' });
-      fetchData(currentUser?.id);
+      const res = await apiFetch(`/api/transactions/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        setConfirmDeleteTxId(null);
+        fetchData(currentUser?.id);
+      }
     } catch {
       console.error('Gagal menghapus transaksi');
     }
   };
 
-  const filteredTransactions = transactions.filter((t) => {
+  const timelineTransactions = useMemo(
+    () => filterTransactionsByTimeline(transactions, timeline),
+    [transactions, timeline]
+  );
+
+  const filteredTransactions = timelineTransactions.filter((t) => {
     const matchSearch =
       t.description.toLowerCase().includes(ledgerSearch.toLowerCase()) ||
       (t.referenceNo || '').toLowerCase().includes(ledgerSearch.toLowerCase()) ||
@@ -253,20 +274,50 @@ export default function App() {
     return matchSearch && matchType && matchCategory;
   });
 
-  const totalIncome = transactions
+  const totalIncomeAll = transactions
     .filter((t) => t.type === 'income')
     .reduce((s, t) => s + Number(t.amount || 0), 0);
 
-  const totalExpense = transactions
+  const totalExpenseAll = transactions
+    .filter((t) => t.type === 'expense')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const netProfitAll = totalIncomeAll - totalExpenseAll;
+  const currentCashBalance = Math.max(0, netProfitAll + 3500000);
+
+  const totalIncome = timelineTransactions
+    .filter((t) => t.type === 'income')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const totalExpense = timelineTransactions
     .filter((t) => t.type === 'expense')
     .reduce((s, t) => s + Number(t.amount || 0), 0);
 
   const netProfit = totalIncome - totalExpense;
-  const currentCashBalance = Math.max(0, netProfit + 3500000);
 
   const periodIncome = health?.periodIncome ?? totalIncome;
   const periodExpense = health?.periodExpense ?? totalExpense;
   const periodNetProfit = health?.periodNetProfit ?? netProfit;
+
+  const categoryDownloadBreakdown = useMemo(() => {
+    const map = new Map<
+      string,
+      { category: string; type: 'income' | 'expense'; count: number; total: number }
+    >();
+    timelineTransactions.forEach((t) => {
+      const key = `${t.type}:${t.category || 'Lain-lain'}`;
+      const cur = map.get(key) || {
+        category: t.category || 'Lain-lain',
+        type: t.type,
+        count: 0,
+        total: 0,
+      };
+      cur.count += 1;
+      cur.total += Number(t.amount || 0);
+      map.set(key, cur);
+    });
+    return Array.from(map.values()).sort((a, b) => b.total - a.total);
+  }, [timelineTransactions]);
 
   if (!currentUser) {
     return (
@@ -498,20 +549,20 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => downloadCsvReport(transactions, currentUser, health)}
+                  onClick={() => downloadCsvReport(timelineTransactions, currentUser, health, null, null, timeline)}
                   className="px-3.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white transition-colors cursor-pointer flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Unduh Excel (.XLSX)
+                  Unduh Excel ({timeline.label})
                 </button>
               </div>
             </div>
 
-            {/* 1. TRAFFIC-LIGHT HEALTH INDICATOR (WITH MULTI-PERIOD SELECTOR) */}
+            {/* 1. TRAFFIC-LIGHT HEALTH INDICATOR (WITH INTERACTIVE CALENDAR TIMELINE) */}
             <TrafficLightCard
               health={health}
-              selectedPeriod={analysisPeriod}
-              onChangePeriod={handleChangePeriod}
+              timeline={timeline}
+              onChangeTimeline={handleChangeTimeline}
               periodLoading={periodLoading}
               onOpenFundingModal={() => setIsFundingModalOpen(true)}
             />
@@ -520,7 +571,7 @@ export default function App() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
                 <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs mb-2">
-                  <span>Pemasukan ({health?.periodLabel || '1 Bulan'})</span>
+                  <span>Pemasukan ({timeline.label})</span>
                   <div className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
                     <ArrowUpRight className="w-4 h-4" />
                   </div>
@@ -535,7 +586,7 @@ export default function App() {
 
               <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
                 <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs mb-2">
-                  <span>Pengeluaran ({health?.periodLabel || '1 Bulan'})</span>
+                  <span>Pengeluaran ({timeline.label})</span>
                   <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400">
                     <ArrowDownRight className="w-4 h-4" />
                   </div>
@@ -572,7 +623,7 @@ export default function App() {
                   </div>
                 </div>
                 <div className="text-2xl font-black text-slate-900 dark:text-white font-mono tabular-nums tracking-tight">
-                  {health?.transactionCount ?? transactions.length} Tx
+                  {health?.transactionCount ?? timelineTransactions.length} Tx
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-2">
                   {products.length} Katalog &middot; Runway {health?.cashRunwayDays || 30} Hari
@@ -626,13 +677,23 @@ export default function App() {
                               {tx.date} {tx.time ? `· ${tx.time}` : ''} &middot; {tx.paymentMethod}
                             </div>
                           </div>
-                          <div
-                            className={`font-bold font-mono tabular-nums shrink-0 ${
-                              isInc ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                            }`}
-                          >
-                            {isInc ? '+' : '-'}
-                            {formatRupiah(tx.amount)}
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div
+                              className={`font-bold font-mono tabular-nums ${
+                                isInc ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                              }`}
+                            >
+                              {isInc ? '+' : '-'}
+                              {formatRupiah(tx.amount)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setReceiptToPrint(transactionToReceiptPayload(tx))}
+                              className="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/60 transition-colors cursor-pointer"
+                              title="Pratinjau & Cetak Struk"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
                       );
@@ -702,69 +763,94 @@ export default function App() {
             onOpenProductModal={() => setIsProductModalOpen(true)}
             onOpenTxModal={() => setIsTxModalOpen(true)}
             onOpenScanModal={() => setIsScanModalOpen(true)}
+            onPrintReceipt={(receipt) => setReceiptToPrint(receipt)}
           />
         )}
 
         {/* TAB 3: BUKU KAS & TRANSAKSI */}
         {activeTab === 'ledger' && (
           <div className="space-y-6">
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div className="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <div className="relative flex-1">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={ledgerSearch}
-                    onChange={(e) => setLedgerSearch(e.target.value)}
-                    placeholder="Cari transaksi, nota, referensi, atau kategori..."
-                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
+            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col gap-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={ledgerSearch}
+                      onChange={(e) => setLedgerSearch(e.target.value)}
+                      placeholder="Cari transaksi, nota, referensi, atau kategori..."
+                      className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+
+                  <select
+                    value={ledgerTypeFilter}
+                    onChange={(e) => setLedgerTypeFilter(e.target.value as any)}
+                    className="py-2 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800"
+                  >
+                    <option value="all">Semua Tipe Transaksi</option>
+                    <option value="income">Hanya Pemasukan (+)</option>
+                    <option value="expense">Hanya Pengeluaran (-)</option>
+                  </select>
+
+                  <select
+                    value={ledgerCategoryFilter}
+                    onChange={(e) => setLedgerCategoryFilter(e.target.value)}
+                    className="py-2 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800"
+                  >
+                    <option value="all">Semua Kategori</option>
+                    <option value="Penjualan Kasir POS">Penjualan Kasir POS</option>
+                    <option value="Penjualan Tunai">Penjualan Tunai</option>
+                    <option value="Penjualan Non-Tunai">Penjualan Non-Tunai</option>
+                    <option value="Belanja Bahan Baku">Belanja Bahan Baku</option>
+                    <option value="Operasional">Operasional</option>
+                    <option value="Gaji Karyawan">Gaji Karyawan</option>
+                    <option value="Sewa Tempat & Listrik">Sewa Tempat &amp; Listrik</option>
+                  </select>
                 </div>
 
-                <select
-                  value={ledgerTypeFilter}
-                  onChange={(e) => setLedgerTypeFilter(e.target.value as any)}
-                  className="py-2 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800"
-                >
-                  <option value="all">Semua Tipe Transaksi</option>
-                  <option value="income">Hanya Pemasukan (+)</option>
-                  <option value="expense">Hanya Pengeluaran (-)</option>
-                </select>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <TimelineCalendarPicker
+                    value={timeline}
+                    onChange={handleChangeTimeline}
+                    disabled={periodLoading}
+                    align="right"
+                  />
 
-                <select
-                  value={ledgerCategoryFilter}
-                  onChange={(e) => setLedgerCategoryFilter(e.target.value)}
-                  className="py-2 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800"
-                >
-                  <option value="all">Semua Kategori</option>
-                  <option value="Penjualan Kasir POS">Penjualan Kasir POS</option>
-                  <option value="Penjualan Tunai">Penjualan Tunai</option>
-                  <option value="Penjualan Non-Tunai">Penjualan Non-Tunai</option>
-                  <option value="Belanja Bahan Baku">Belanja Bahan Baku</option>
-                  <option value="Operasional">Operasional</option>
-                  <option value="Gaji Karyawan">Gaji Karyawan</option>
-                  <option value="Sewa Tempat & Listrik">Sewa Tempat &amp; Listrik</option>
-                </select>
+                  <button
+                    type="button"
+                    onClick={() => downloadCsvReport(timelineTransactions, currentUser, health, null, null, timeline)}
+                    className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Unduh Excel (.XLSX)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsTxModalOpen(true)}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    Catat Manual
+                  </button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => downloadCsvReport(transactions, currentUser, health)}
-                  className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Unduh Excel (.XLSX)
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsTxModalOpen(true)}
-                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
-                >
-                  <PlusCircle className="w-3.5 h-3.5" />
-                  Catat Manual
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <span>
+                  Menampilkan <b className="text-slate-800 dark:text-slate-100">{filteredTransactions.length}</b> transaksi pada timeline{' '}
+                  <b className="text-blue-700 dark:text-blue-400">{timeline.label}</b>
+                </span>
+                <div className="flex items-center gap-3 font-mono">
+                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                    Masuk: +{formatRupiah(totalIncome)}
+                  </span>
+                  <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                    Keluar: -{formatRupiah(totalExpense)}
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -835,15 +921,44 @@ export default function App() {
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
                               {!isIncome ? `-${formatRupiah(t.amount)}` : '-'}
                             </td>
-                            <td className="py-2.5 px-3 text-center">
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteTransaction(t.id)}
-                                className="text-slate-400 hover:text-rose-600 p-1 rounded transition-colors cursor-pointer"
-                                title="Hapus Transaksi"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                            <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setReceiptToPrint(transactionToReceiptPayload(t))}
+                                  className="text-slate-500 hover:text-blue-600 p-1 rounded hover:bg-blue-50 dark:hover:bg-blue-950/60 transition-colors cursor-pointer"
+                                  title="Tampilkan & Cetak Struk"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                </button>
+                                {confirmDeleteTxId === t.id ? (
+                                  <div className="inline-flex items-center gap-1 bg-rose-50 dark:bg-rose-950/70 px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTransaction(t.id)}
+                                      className="text-[10px] font-bold text-rose-700 dark:text-rose-300 hover:underline cursor-pointer"
+                                    >
+                                      Hapus
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteTxId(null)}
+                                      className="text-[10px] font-semibold text-slate-500 hover:underline cursor-pointer"
+                                    >
+                                      Batal
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTxId(t.id)}
+                                    className="text-slate-400 hover:text-rose-600 p-1 rounded transition-colors cursor-pointer"
+                                    title="Hapus Transaksi"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -929,11 +1044,19 @@ export default function App() {
                           </div>
                         </div>
 
-                        <div className="text-right shrink-0">
+                        <div className="text-right shrink-0 space-y-1.5">
                           <div className="font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400 text-sm">
                             -{formatRupiah(t.amount)}
                           </div>
-                          <span className="text-[10px] text-slate-400">via {t.paymentMethod}</span>
+                          <div className="text-[10px] text-slate-400">via {t.paymentMethod}</div>
+                          <button
+                            type="button"
+                            onClick={() => setReceiptToPrint(transactionToReceiptPayload(t))}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/60 text-slate-700 dark:text-slate-200 hover:text-blue-700 text-[11px] font-bold border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                          >
+                            <Printer className="w-3 h-3" />
+                            <span>Cetak Struk</span>
+                          </button>
                         </div>
                       </div>
                     ))
@@ -946,35 +1069,91 @@ export default function App() {
         {/* TAB 5: LAPORAN KEUANGAN & BUKU BESAR */}
         {activeTab === 'reports' && (
           <div className="space-y-6">
-            <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                  <FileSpreadsheet className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                  Laporan Keuangan Profesional &amp; Kesiapan KUR Perbankan
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Laporan Laba Rugi, Neraca Keuangan, Tabel Kas Harian, dan Buku Besar sesuai standar SAK EMKM.
-                </p>
+            <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-base font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                    <FileSpreadsheet className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                    Laporan Keuangan, Kategori &amp; Unduhan Excel / PDF
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Pilih tanggal, bulan, tahun, atau rentang kalender di bawah ini. Seluruh ringkasan kategori, Laba Rugi, Buku Besar, dan file Excel yang diunduh otomatis mengikuti timeline pilihan Anda.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <TimelineCalendarPicker
+                    value={timeline}
+                    onChange={handleChangeTimeline}
+                    disabled={periodLoading}
+                    align="right"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => downloadCsvReport(timelineTransactions, currentUser, health, null, null, timeline)}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Unduh Excel (.XLSX)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsFundingModalOpen(true)}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Buka Laporan Resmi (PDF/Cetak)
+                  </button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => downloadCsvReport(transactions, currentUser, health)}
-                  className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Unduh Excel (.XLSX)
-                </button>
+              {/* Preview Isi Unduhan & Ringkasan Kategori sesuai Timeline */}
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-200">
+                    <Calendar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span>Ringkasan Kategori &amp; Data Siap Unduh ({timeline.label})</span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    {timelineTransactions.length} transaksi &middot; Pemasukan {formatRupiah(totalIncome)} &middot; Pengeluaran {formatRupiah(totalExpense)}
+                  </span>
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => setIsFundingModalOpen(true)}
-                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  Buka Laporan Siap Pinjam (PDF/Cetak)
-                </button>
+                {categoryDownloadBreakdown.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-dashed border-slate-200 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 text-center">
+                    Belum ada transaksi pada timeline <b>{timeline.label}</b>. Pilih tanggal atau rentang kalender lain untuk melihat data &amp; mengunduh laporan.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {categoryDownloadBreakdown.map((item) => (
+                      <div
+                        key={`${item.type}-${item.category}`}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                            {item.category}
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            {item.count} transaksi &middot; {item.type === 'income' ? 'Pemasukan' : 'Pengeluaran'}
+                          </div>
+                        </div>
+                        <div
+                          className={`font-mono font-bold tabular-nums shrink-0 ${
+                            item.type === 'income'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {item.type === 'income' ? '+' : '-'}
+                          {formatRupiah(item.total)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -986,7 +1165,7 @@ export default function App() {
                     Laporan Laba Rugi Berjalan (Profit &amp; Loss)
                   </h4>
                   <p className="text-xs text-slate-400">
-                    Periode: {new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })}
+                    Timeline Aktif: {timeline.label} ({timelineTransactions.length} transaksi)
                   </p>
                 </div>
                 <span className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1 rounded-md border border-emerald-200 dark:border-emerald-800">
@@ -1013,7 +1192,7 @@ export default function App() {
                       <td className="py-1.5 px-6">&bull; Penjualan Non-Tunai (Transfer Bank, E-Wallet, Kartu)</td>
                       <td className="py-1.5 px-4 text-right font-mono tabular-nums">
                         {formatRupiah(
-                          transactions
+                          timelineTransactions
                             .filter(
                               (t) =>
                                 t.type === 'income' &&
@@ -1028,7 +1207,7 @@ export default function App() {
                       <td className="py-1.5 px-4 text-right font-mono">
                         {totalIncome > 0
                           ? (
-                              (transactions
+                              (timelineTransactions
                                 .filter(
                                   (t) =>
                                     t.type === 'income' &&
@@ -1049,7 +1228,7 @@ export default function App() {
                       <td className="py-1.5 px-6">&bull; Penjualan Tunai &amp; Kasir POS</td>
                       <td className="py-1.5 px-4 text-right font-mono tabular-nums">
                         {formatRupiah(
-                          transactions
+                          timelineTransactions
                             .filter((t) => t.type === 'income' && t.paymentMethod === 'Tunai')
                             .reduce((s, t) => s + Number(t.amount || 0), 0)
                         )}
@@ -1057,7 +1236,7 @@ export default function App() {
                       <td className="py-1.5 px-4 text-right font-mono">
                         {totalIncome > 0
                           ? (
-                              (transactions
+                              (timelineTransactions
                                 .filter((t) => t.type === 'income' && t.paymentMethod === 'Tunai')
                                 .reduce((s, t) => s + Number(t.amount || 0), 0) /
                                 totalIncome) *
@@ -1088,7 +1267,7 @@ export default function App() {
 
             {/* Buku Besar & Neraca Saldo Card */}
             {(() => {
-              const glData = buildGeneralLedger(transactions);
+              const glData = buildGeneralLedger(timelineTransactions);
               const isTrialBalanceBalanced = glData.totalDebit === glData.totalCredit;
 
               return (
@@ -1285,9 +1464,18 @@ export default function App() {
       <FundingReadyReportModal
         isOpen={isFundingModalOpen}
         onClose={() => setIsFundingModalOpen(false)}
-        transactions={transactions}
+        transactions={timelineTransactions}
         user={currentUser}
         health={health}
+        timeline={timeline}
+        onChangeTimeline={handleChangeTimeline}
+      />
+
+      <ReceiptPrintModal
+        isOpen={!!receiptToPrint}
+        onClose={() => setReceiptToPrint(null)}
+        receipt={receiptToPrint}
+        user={currentUser}
       />
 
       <ProductCatalogModal

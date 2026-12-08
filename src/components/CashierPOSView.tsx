@@ -16,11 +16,13 @@ import {
   Package,
   Receipt,
   AlertCircle,
+  Printer,
 } from 'lucide-react';
-import { ProductItem, Transaction, TransactionItem } from '../types';
+import { ProductItem, ReceiptPayload, Transaction, TransactionItem } from '../types';
 import { formatRupiah } from '../utils/exportReport';
 import { playIncomeSound, sendBrowserNotification } from '../utils/notification';
-import { parseApiResponse } from '../utils/api';
+import { apiFetch, parseApiResponse } from '../utils/api';
+import { transactionToReceiptPayload } from '../utils/thermalPrint';
 
 interface CashierPOSViewProps {
   userId: string;
@@ -30,6 +32,7 @@ interface CashierPOSViewProps {
   onOpenProductModal: () => void;
   onOpenTxModal: () => void;
   onOpenScanModal: () => void;
+  onPrintReceipt: (receipt: ReceiptPayload) => void;
 }
 
 export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
@@ -40,6 +43,7 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
   onOpenProductModal,
   onOpenTxModal,
   onOpenScanModal,
+  onPrintReceipt,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Semua');
@@ -51,15 +55,7 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [lastReceipt, setLastReceipt] = useState<{
-    referenceNo: string;
-    total: number;
-    time: string;
-    date: string;
-    paymentMethod: string;
-    itemCount: number;
-    change: number;
-  } | null>(null);
+  const [lastReceipt, setLastReceipt] = useState<ReceiptPayload | null>(null);
   const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
@@ -161,7 +157,7 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
       paymentMethod === 'Tunai' ? 'Penjualan Kasir POS' : 'Penjualan Non-Tunai';
 
     try {
-      const res = await fetch('/api/transactions', {
+      const res = await apiFetch('/api/transactions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -189,15 +185,23 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
         body: `${formatRupiah(subtotal)} (${totalItems} item) via ${paymentMethod} telah masuk ke Buku Kas & Laporan.`,
       });
 
-      setLastReceipt({
+      const receiptPayload: ReceiptPayload = {
         referenceNo: data.transaction?.referenceNo || 'POS-' + Date.now(),
-        total: subtotal,
-        time: timeStr,
         date: dateStr,
+        time: timeStr,
+        description: summaryDesc,
+        category: txCategory,
+        type: 'income',
         paymentMethod,
-        itemCount: totalItems,
+        total: subtotal,
+        cashReceived:
+          paymentMethod === 'Tunai' && cashReceived !== '' ? Number(cashReceived) : subtotal,
         change: Math.max(0, changeAmount),
-      });
+        notes: customerNote.trim() || undefined,
+        source: 'pos',
+        items: cartItemsPayload,
+      };
+      setLastReceipt(receiptPayload);
 
       setCart([]);
       setCashReceived('');
@@ -214,7 +218,7 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
     setDeletingProductId(productId);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+      const res = await apiFetch(`/api/products/${encodeURIComponent(productId)}`, {
         method: 'DELETE',
       });
       const data = await parseApiResponse(res);
@@ -455,14 +459,24 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {recentPosTxs.map((tx) => (
                   <div key={tx.id} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">{tx.description}</div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                         {tx.date} {tx.time ? `· ${tx.time}` : ''} &middot; {tx.referenceNo} &middot; {tx.paymentMethod}
                       </div>
                     </div>
-                    <div className="font-bold font-mono text-emerald-700 dark:text-emerald-400 shrink-0 tabular-nums">
-                      +{formatRupiah(tx.amount)}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="font-bold font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        +{formatRupiah(tx.amount)}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onPrintReceipt(transactionToReceiptPayload(tx))}
+                        className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:border-blue-300 text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-300 transition-colors cursor-pointer"
+                        title="Tampilkan & Cetak Struk"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -499,7 +513,7 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
           )}
 
           {lastReceipt && (
-            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs space-y-1">
+            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs space-y-2">
               <div className="font-bold flex items-center gap-1.5 text-emerald-800">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                 Transaksi Kasir Tercatat!
@@ -511,12 +525,20 @@ export const CashierPOSView: React.FC<CashierPOSViewProps> = ({
                 <span>Total ({lastReceipt.paymentMethod})</span>
                 <span className="font-mono">{formatRupiah(lastReceipt.total)}</span>
               </div>
-              {lastReceipt.change > 0 && (
+              {typeof lastReceipt.change === 'number' && lastReceipt.change > 0 && (
                 <div className="flex items-center justify-between text-[11px]">
                   <span>Kembalian Tunai</span>
                   <span className="font-mono font-bold">{formatRupiah(lastReceipt.change)}</span>
                 </div>
               )}
+              <button
+                type="button"
+                onClick={() => onPrintReceipt(lastReceipt)}
+                className="w-full mt-1 py-2 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Tampilkan &amp; Cetak Struk Belanja</span>
+              </button>
             </div>
           )}
 

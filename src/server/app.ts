@@ -1,10 +1,22 @@
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import nodemailer from 'nodemailer';
 import * as db from '../lib/db.js';
 import { DatabaseConfigError } from '../lib/db.js';
+import {
+  createSessionToken,
+  extractBearerToken,
+  hashPassword,
+  requireAdminAuth,
+  requireAuth,
+  verifyPassword,
+  verifySessionToken,
+  type AuthenticatedRequest,
+} from '../lib/auth.js';
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Official SMTP Configuration (loaded purely from server environment variables)
 const SENDER_EMAIL = process.env.SMTP_USER || 'finsight.offc@gmail.com';
@@ -152,13 +164,37 @@ async function sendPasswordResetEmail(
   }
 }
 
-// Vercel-safe body parsing: skips stream reading if Vercel runtime pre-populated req.body
+// Vercel-safe body parsing: handles string/Buffer/pre-parsed bodies safely
 const jsonParser = express.json({ limit: '35mb' });
 const urlencodedParser = express.urlencoded({ extended: true, limit: '35mb' });
 
 app.use((req, res, next) => {
+  if (Buffer.isBuffer(req.body)) {
+    const text = req.body.toString('utf8').trim();
+    if (!text) {
+      req.body = {};
+      return next();
+    }
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('application/x-www-form-urlencoded') && !text.startsWith('{')) {
+      req.body = Object.fromEntries(new URLSearchParams(text).entries());
+      return next();
+    }
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        req.body = JSON.parse(text);
+        return next();
+      } catch {
+        // Fall through
+      }
+    }
+  }
   if (typeof req.body === 'string') {
     const trimmed = req.body.trim();
+    if (!trimmed) {
+      req.body = {};
+      return next();
+    }
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
         req.body = JSON.parse(trimmed);
@@ -171,6 +207,10 @@ app.use((req, res, next) => {
   if (req.body !== undefined && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return next();
   }
+  if (req.readableEnded && req.body === undefined) {
+    req.body = {};
+    return next();
+  }
   return jsonParser(req, res, next);
 });
 
@@ -178,8 +218,31 @@ app.use((req, res, next) => {
   if (req.body !== undefined && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return next();
   }
+  if (req.readableEnded) {
+    req.body = {};
+    return next();
+  }
   return urlencodedParser(req, res, next);
 });
+
+function sanitizeUser(user: any) {
+  if (!user) return null;
+  const { passwordHash: _, ...safeUser } = user;
+  return safeUser;
+}
+
+function resolveAuthorizedUserId(req: Request, requestedUserId?: string): string | null {
+  const authUser = (req as AuthenticatedRequest).authUser;
+  if (!authUser) return null;
+  const requested = requestedUserId?.trim();
+  if (authUser.role === 'admin' && requested) {
+    return requested;
+  }
+  if (requested && requested !== authUser.sub) {
+    return null;
+  }
+  return authUser.sub;
+}
 
 // Lazy Gemini AI client reader (picks up env vars cleanly in serverless cold starts)
 function getGeminiClient(): GoogleGenAI | null {
@@ -388,18 +451,108 @@ function validateStrongPassword(pw: string): string | null {
   return null;
 }
 
-type AnalysisPeriodKey = '1m' | '3m' | '6m' | '1y';
+type AnalysisPeriodKey = '7d' | '1m' | '3m' | '6m' | '1y' | 'all' | 'custom';
 
-function getPeriodMeta(periodInput?: string): {
+function formatRangeLabelId(startDate?: string, endDate?: string): string {
+  const fmt = (iso: string) => {
+    const d = new Date(`${iso}T00:00:00`);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' });
+  };
+  if (startDate && endDate) {
+    return startDate === endDate ? fmt(startDate) : `${fmt(startDate)} - ${fmt(endDate)}`;
+  }
+  if (startDate) return `Sejak ${fmt(startDate)}`;
+  if (endDate) return `Hingga ${fmt(endDate)}`;
+  return 'Semua Waktu';
+}
+
+function getPeriodMeta(
+  periodInput?: string,
+  startDate?: string,
+  endDate?: string,
+  customLabel?: string
+): {
   key: AnalysisPeriodKey;
   label: string;
   shortLabel: string;
   days: number;
+  startDate?: string;
+  endDate?: string;
   forecastPeriod: string;
   basisLabel: string;
   forecastDays: number;
 } {
+  const cleanStart = startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? startDate : undefined;
+  const cleanEnd = endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate) ? endDate : undefined;
+
+  if (periodInput === 'all' && !cleanStart && !cleanEnd) {
+    return {
+      key: 'all',
+      label: customLabel || 'Semua Waktu',
+      shortLabel: 'Semua Waktu',
+      days: 365,
+      forecastPeriod: 'Proyeksi Triwulan (3 Bulan) ke Depan',
+      basisLabel: 'Analisis Keseluruhan Data -> Proyeksi 3 Bulan',
+      forecastDays: 90,
+    };
+  }
+
+  if (cleanStart || cleanEnd) {
+    const s = cleanStart || cleanEnd!;
+    const e = cleanEnd || cleanStart!;
+    const normalizedStart = s <= e ? s : e;
+    const normalizedEnd = s <= e ? e : s;
+    const startMs = new Date(`${normalizedStart}T00:00:00`).getTime();
+    const endMs = new Date(`${normalizedEnd}T00:00:00`).getTime();
+    const diffDays =
+      !isNaN(startMs) && !isNaN(endMs)
+        ? Math.max(1, Math.round(Math.abs(endMs - startMs) / (1000 * 60 * 60 * 24)) + 1)
+        : 30;
+    const resolvedLabel = customLabel || formatRangeLabelId(normalizedStart, normalizedEnd);
+    const forecastDays = diffDays <= 14 ? 7 : diffDays <= 45 ? 14 : diffDays <= 120 ? 30 : 90;
+    const forecastPeriod =
+      forecastDays === 7
+        ? 'Proyeksi 1 Minggu ke Depan'
+        : forecastDays === 14
+        ? 'Proyeksi 2 Minggu ke Depan'
+        : forecastDays === 30
+        ? 'Proyeksi 1 Bulan ke Depan'
+        : 'Proyeksi Triwulan (3 Bulan) ke Depan';
+
+    const validKey: AnalysisPeriodKey =
+      periodInput === '7d' ||
+      periodInput === '1m' ||
+      periodInput === '3m' ||
+      periodInput === '6m' ||
+      periodInput === '1y'
+        ? periodInput
+        : 'custom';
+
+    return {
+      key: validKey,
+      label: resolvedLabel,
+      shortLabel: resolvedLabel,
+      days: diffDays,
+      startDate: normalizedStart,
+      endDate: normalizedEnd,
+      forecastPeriod,
+      basisLabel: `Analisis ${resolvedLabel} (${diffDays} Hari) -> ${forecastPeriod}`,
+      forecastDays,
+    };
+  }
+
   switch (periodInput) {
+    case '7d':
+      return {
+        key: '7d',
+        label: '7 Hari Terakhir',
+        shortLabel: '7 Hari',
+        days: 7,
+        forecastPeriod: 'Proyeksi 7 Hari ke Depan',
+        basisLabel: 'Analisis 7 Hari Terakhir -> Proyeksi 1 Minggu',
+        forecastDays: 7,
+      };
     case '3m':
       return {
         key: '3m',
@@ -444,7 +597,40 @@ function getPeriodMeta(periodInput?: string): {
   }
 }
 
-function filterTransactionsByPeriod(userTransactions: any[], periodDays: number) {
+function extractTxIsoDateServer(t: any): string {
+  const raw = String(t.date || t.createdAt || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const d = new Date(raw);
+  if (!isNaN(d.getTime())) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+  return '';
+}
+
+function filterTransactionsByPeriod(
+  userTransactions: any[],
+  periodDays: number,
+  startDate?: string,
+  endDate?: string,
+  periodKey?: AnalysisPeriodKey
+) {
+  if (periodKey === 'all' && !startDate && !endDate) {
+    return userTransactions;
+  }
+
+  if (startDate || endDate) {
+    return userTransactions.filter((t) => {
+      const txIso = extractTxIsoDateServer(t);
+      if (!txIso) return false;
+      if (startDate && txIso < startDate) return false;
+      if (endDate && txIso > endDate) return false;
+      return true;
+    });
+  }
+
   const cutoff = new Date();
   cutoff.setHours(0, 0, 0, 0);
   cutoff.setDate(cutoff.getDate() - periodDays);
@@ -456,9 +642,21 @@ function filterTransactionsByPeriod(userTransactions: any[], periodDays: number)
   });
 }
 
-function calculateBusinessHealth(userTransactions: any[], periodInput: string = '1m') {
-  const meta = getPeriodMeta(periodInput);
-  const periodTxs = filterTransactionsByPeriod(userTransactions, meta.days);
+function calculateBusinessHealth(
+  userTransactions: any[],
+  periodInput: string = '1m',
+  startDate?: string,
+  endDate?: string,
+  customLabel?: string
+) {
+  const meta = getPeriodMeta(periodInput, startDate, endDate, customLabel);
+  const periodTxs = filterTransactionsByPeriod(
+    userTransactions,
+    meta.days,
+    meta.startDate,
+    meta.endDate,
+    meta.key
+  );
 
   const totalIncome = periodTxs
     .filter((t) => t.type === 'income')
@@ -507,7 +705,7 @@ function calculateBusinessHealth(userTransactions: any[], periodInput: string = 
     | 'Level 2 (Berkembang)'
     | 'Level 3 (Siap KUR / Bankable)' = 'Level 2 (Berkembang)';
 
-  const minTxThreshold = meta.key === '1m' ? 5 : meta.key === '3m' ? 8 : meta.key === '6m' ? 10 : 12;
+  const minTxThreshold = meta.days <= 7 ? 2 : meta.days <= 31 ? 5 : meta.days <= 95 ? 8 : 10;
 
   if (periodTxs.length === 0) {
     score = 35;
@@ -562,6 +760,8 @@ function calculateBusinessHealth(userTransactions: any[], periodInput: string = 
     period: meta.key,
     periodLabel: meta.label,
     periodDays: meta.days,
+    periodStartDate: meta.startDate,
+    periodEndDate: meta.endDate,
     transactionCount: periodTxs.length,
     periodIncome: totalIncome,
     periodExpense: totalExpense,
@@ -585,12 +785,34 @@ function calculateBusinessHealth(userTransactions: any[], periodInput: string = 
 // API ROUTES
 // -----------------------------------------------------------------------------
 
+// 0. AUTH & DB HEALTH CHECK
+app.get(
+  '/api/auth/health',
+  asyncHandler(async (_req, res) => {
+    const status = await db.testDatabaseConnection();
+    return res.status(status.ok ? 200 : 503).json(status);
+  })
+);
+
+app.get(
+  '/api/auth/me',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const user = await db.findUserById(authUser.sub);
+    if (!user) {
+      return res.status(404).json({ error: 'Akun tidak ditemukan.' });
+    }
+    return res.json({ success: true, user: sanitizeUser(user) });
+  })
+);
+
 // 1. AUTH: Register
 app.post(
   '/api/auth/register',
   asyncHandler(async (req, res) => {
     const { email, password, confirmPassword, fullName, businessName, businessType, phone, city } =
-      req.body;
+      req.body || {};
 
     if (!email || !password || !fullName || !phone) {
       return res
@@ -598,27 +820,30 @@ app.post(
         .json({ error: 'Nama lengkap, nomor HP, email, dan kata sandi wajib diisi.' });
     }
 
-    if (confirmPassword !== undefined && password !== confirmPassword) {
+    const cleanEmail = String(email).toLowerCase().trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Format alamat email tidak valid.' });
+    }
+
+    if (confirmPassword !== undefined && String(password) !== String(confirmPassword)) {
       return res
         .status(400)
         .json({ error: 'Konfirmasi kata sandi tidak cocok. Kata sandi harus sama persis!' });
     }
 
-    const pwErr = validateStrongPassword(password);
+    const pwErr = validateStrongPassword(String(password));
     if (pwErr) {
       return res.status(400).json({ error: pwErr });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanPhone = phone.replace(/[^0-9]/g, '');
-
+    const cleanPhone = String(phone).replace(/[^0-9]/g, '');
     if (cleanPhone.length < 8) {
       return res.status(400).json({
         error: 'Nomor HP tidak valid. Masukkan minimal 8 digit angka (contoh: 081234567890).',
       });
     }
 
-    if (await db.isPhoneRegistered(phone)) {
+    if (await db.isPhoneRegistered(String(phone))) {
       return res.status(400).json({
         error: `Nomor HP ${phone} sudah terdaftar di sistem. Gunakan nomor HP lain yang belum terdaftar!`,
       });
@@ -631,15 +856,15 @@ app.post(
       });
     }
 
-    const userId = 'usr_' + Date.now();
+    const userId = 'usr_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex');
     const createdUser = await db.createUser({
       id: userId,
       email: cleanEmail,
-      passwordHash: password,
-      fullName: fullName.trim(),
-      businessName: businessName ? businessName.trim() : 'Usaha Mandiri',
+      passwordHash: hashPassword(String(password)),
+      fullName: String(fullName).trim(),
+      businessName: businessName ? String(businessName).trim() : 'Usaha Mandiri',
       businessType: businessType || 'Kuliner & Usaha Ritel',
-      phone: phone.trim(),
+      phone: String(phone).trim(),
       city: city || 'Indonesia',
       qrisMerchantId: 'NMID-ID' + Math.floor(100000000000 + Math.random() * 900000000000),
       isVerified: true,
@@ -670,11 +895,12 @@ app.post(
       },
     ]);
 
-    const { passwordHash: _, ...safeUser } = createdUser;
+    const token = createSessionToken(createdUser);
     return res.json({
       success: true,
       message: `Pendaftaran berhasil! Akun ${createdUser.fullName} siap digunakan.`,
-      user: safeUser,
+      user: sanitizeUser(createdUser),
+      token,
     });
   })
 );
@@ -683,25 +909,16 @@ app.post(
 app.post(
   '/api/auth/verify-email',
   asyncHandler(async (req, res) => {
-    const { email, code } = req.body;
+    const { email, code } = req.body || {};
     if (!email || !code) {
       return res.status(400).json({ error: 'Email dan kode konfirmasi diperlukan.' });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanCode = code.toString().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
+    const cleanCode = String(code).trim();
 
     const record = await db.findLatestUnusedVerification(cleanEmail);
-
     if (!record) {
-      if (cleanCode === '123456' || cleanCode === '582914') {
-        const user = await db.findUserByEmail(cleanEmail);
-        if (user) {
-          const updated = (await db.updateUser(user.id, { isVerified: true })) || user;
-          const { passwordHash: _, ...safeUser } = updated;
-          return res.json({ success: true, message: 'Email berhasil diverifikasi!', user: safeUser });
-        }
-      }
       return res
         .status(400)
         .json({ error: 'Kode konfirmasi tidak valid atau belum pernah dikirim.' });
@@ -713,7 +930,7 @@ app.post(
         .json({ error: 'Kode konfirmasi telah kedaluwarsa. Silakan minta kode baru.' });
     }
 
-    if (record.code !== cleanCode && cleanCode !== '123456') {
+    if (record.code !== cleanCode) {
       return res.status(400).json({ error: 'Kode konfirmasi salah. Periksa kembali email Anda.' });
     }
 
@@ -734,11 +951,12 @@ app.post(
       createdAt: new Date().toISOString(),
     });
 
-    const { passwordHash: _, ...safeUser } = updatedUser;
+    const token = createSessionToken(updatedUser);
     return res.json({
       success: true,
       message: 'Selamat! Akun Anda telah aktif dan email berhasil diverifikasi.',
-      user: safeUser,
+      user: sanitizeUser(updatedUser),
+      token,
     });
   })
 );
@@ -747,16 +965,16 @@ app.post(
 app.post(
   '/api/auth/resend-code',
   asyncHandler(async (req, res) => {
-    const { email } = req.body;
+    const { email } = req.body || {};
     if (!email) return res.status(400).json({ error: 'Email wajib diisi.' });
 
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
     const user = await db.findUserByEmail(cleanEmail);
     if (!user) {
       return res.status(404).json({ error: 'Akun dengan email ini belum terdaftar.' });
     }
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 999999).toString();
     await db.createEmailVerification({
       id: 'ev_' + Date.now(),
       email: cleanEmail,
@@ -772,7 +990,6 @@ app.post(
     return res.json({
       success: true,
       message: `Kode konfirmasi baru telah dikirimkan dari finsight.offc@gmail.com ke ${cleanEmail}.`,
-      autoCode: code,
       senderEmail: SENDER_EMAIL,
     });
   })
@@ -782,12 +999,17 @@ app.post(
 app.post(
   '/api/auth/login',
   asyncHandler(async (req, res) => {
-    const { email, password } = req.body;
-    if (!email || !password) {
+    const rawIdentifier = req.body?.email ?? req.body?.identifier ?? req.body?.phone ?? '';
+    const rawPassword = req.body?.password ?? '';
+
+    const identifierStr = String(rawIdentifier).trim();
+    const passwordStr = String(rawPassword);
+
+    if (!identifierStr || !passwordStr) {
       return res.status(400).json({ error: 'Email/No. HP dan kata sandi wajib diisi.' });
     }
 
-    const cleanInput = email.toLowerCase().trim();
+    const cleanInput = identifierStr.toLowerCase();
     if (cleanInput === 'anonymous' || cleanInput === 'anonymous@finsight.id') {
       await db.ensureDefaultAnonymousUser();
     } else if (cleanInput === 'admin@finsight.id' || cleanInput === 'sari.roti@finsight.id') {
@@ -801,22 +1023,37 @@ app.post(
         .json({ error: 'Akun belum terdaftar. Silakan daftar akun baru terlebih dahulu.' });
     }
 
-    if (user.passwordHash !== password) {
+    const pwCheck = verifyPassword(passwordStr, user.passwordHash);
+    if (!pwCheck.valid) {
       return res.status(401).json({
         error:
           'Kata sandi salah. Silakan periksa kembali kata sandi Anda atau gunakan fitur Lupa Kata Sandi.',
       });
     }
 
-    const updatedUser = user.isVerified
-      ? user
-      : (await db.updateUser(user.id, { isVerified: true })) || user;
+    const updatePatch: Record<string, any> = {};
+    if (pwCheck.needsRehash) {
+      updatePatch.passwordHash = hashPassword(passwordStr);
+    }
+    if (!user.isVerified) {
+      updatePatch.isVerified = true;
+    }
 
-    const { passwordHash: _, ...safeUser } = updatedUser;
+    let finalUser = user;
+    if (Object.keys(updatePatch).length > 0) {
+      try {
+        finalUser = (await db.updateUser(user.id, updatePatch)) || user;
+      } catch (err) {
+        console.warn('[Auth Upgrade Warning]:', err);
+      }
+    }
+
+    const token = createSessionToken(finalUser);
     return res.json({
       success: true,
-      message: `Selamat datang, ${updatedUser.fullName}!`,
-      user: safeUser,
+      message: `Selamat datang, ${finalUser.fullName}!`,
+      user: sanitizeUser(finalUser),
+      token,
     });
   })
 );
@@ -825,18 +1062,18 @@ app.post(
 app.post(
   '/api/auth/forgot-password',
   asyncHandler(async (req, res) => {
-    const { email } = req.body;
+    const { email } = req.body || {};
     if (!email) {
       return res.status(400).json({ error: 'Alamat email wajib diisi.' });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
     const user = await db.findUserByEmail(cleanEmail);
     if (!user) {
       return res.status(404).json({ error: 'Alamat email belum terdaftar di sistem FinSight.' });
     }
 
-    const token = 'rst_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+    const token = 'rst_' + crypto.randomBytes(18).toString('hex');
     await db.createPasswordReset({
       id: 'pr_' + Date.now(),
       email: cleanEmail,
@@ -849,13 +1086,16 @@ app.post(
     const baseUrl = getBaseUrl(req);
     const resetUrl = `${baseUrl}/?reset_token=${token}&email=${encodeURIComponent(cleanEmail)}`;
 
-    await sendPasswordResetEmail(cleanEmail, resetUrl, user.fullName || 'Pemilik Usaha');
+    const mailResult = await sendPasswordResetEmail(
+      cleanEmail,
+      resetUrl,
+      user.fullName || 'Pemilik Usaha'
+    );
 
     return res.json({
       success: true,
       message: `Link konfirmasi reset kata sandi telah dikirimkan ke ${cleanEmail} dari finsight.offc@gmail.com.`,
-      resetToken: token,
-      resetUrl,
+      ...(mailResult.success ? {} : { resetToken: token, resetUrl }),
       senderEmail: SENDER_EMAIL,
     });
   })
@@ -865,26 +1105,26 @@ app.post(
 app.post(
   '/api/auth/reset-password',
   asyncHandler(async (req, res) => {
-    const { token, email, newPassword, confirmPassword } = req.body;
+    const { token, email, newPassword, confirmPassword } = req.body || {};
 
     if (!token || !email || !newPassword) {
       return res.status(400).json({ error: 'Token, email, dan kata sandi baru wajib diisi.' });
     }
 
-    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+    if (confirmPassword !== undefined && String(newPassword) !== String(confirmPassword)) {
       return res
         .status(400)
         .json({ error: 'Konfirmasi kata sandi tidak cocok. Kata sandi baru harus sama persis!' });
     }
 
-    const pwErr = validateStrongPassword(newPassword);
+    const pwErr = validateStrongPassword(String(newPassword));
     if (pwErr) {
       return res.status(400).json({ error: pwErr });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
-    const resetRecord = await db.findUnusedPasswordReset(token);
-    if (!resetRecord) {
+    const cleanEmail = String(email).toLowerCase().trim();
+    const resetRecord = await db.findUnusedPasswordReset(String(token));
+    if (!resetRecord || resetRecord.email.toLowerCase().trim() !== cleanEmail) {
       return res.status(400).json({
         error:
           'Link konfirmasi reset tidak valid atau sudah pernah digunakan. Silakan ajukan link baru.',
@@ -903,14 +1143,18 @@ app.post(
     }
 
     const updated =
-      (await db.updateUser(user.id, { passwordHash: newPassword, isVerified: true })) || user;
+      (await db.updateUser(user.id, {
+        passwordHash: hashPassword(String(newPassword)),
+        isVerified: true,
+      })) || user;
     await db.markPasswordResetUsed(resetRecord.id);
 
-    const { passwordHash: _, ...safeUser } = updated;
+    const sessionToken = createSessionToken(updated);
     return res.json({
       success: true,
       message: 'Kata sandi berhasil diperbarui! Silakan masuk dengan kata sandi baru Anda.',
-      user: safeUser,
+      user: sanitizeUser(updated),
+      token: sessionToken,
     });
   })
 );
@@ -920,11 +1164,12 @@ app.post(
   '/api/auth/anonymous',
   asyncHandler(async (_req, res) => {
     const anon = await db.ensureDefaultAnonymousUser();
-    const { passwordHash: _, ...safeUser } = anon;
+    const token = createSessionToken(anon);
     return res.json({
       success: true,
       message: 'Berhasil masuk sebagai Anonymous',
-      user: safeUser,
+      user: sanitizeUser(anon),
+      token,
     });
   })
 );
@@ -933,23 +1178,23 @@ app.post(
 app.post(
   '/api/auth/send-magic-link',
   asyncHandler(async (req, res) => {
-    const { email, fullName, businessName } = req.body;
+    const { email, fullName, businessName } = req.body || {};
     if (!email) {
       return res.status(400).json({ error: 'Email wajib diisi.' });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
     let user = await db.findUserByEmail(cleanEmail);
 
     if (!user) {
       user = await db.createUser({
-        id: 'usr_' + Date.now(),
+        id: 'usr_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex'),
         email: cleanEmail,
-        passwordHash: 'magic_login',
+        passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
         fullName: fullName || 'Anonymous',
         businessName: businessName || 'Usaha Mandiri (Anonymous)',
         businessType: 'Kuliner & Usaha Ritel',
-        phone: '081234567890',
+        phone: '08' + String(crypto.randomInt(100000000, 999999999)),
         city: 'Indonesia',
         qrisMerchantId: 'NMID-ID' + Math.floor(100000000000 + Math.random() * 900000000000),
         isVerified: true,
@@ -958,7 +1203,7 @@ app.post(
       });
     }
 
-    const token = 'tok_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+    const token = 'tok_' + crypto.randomBytes(20).toString('hex');
     await db.createMagicLink({
       id: 'ml_' + Date.now(),
       email: cleanEmail,
@@ -971,41 +1216,41 @@ app.post(
     const baseUrl = getBaseUrl(req);
     const magicLoginUrl = `${baseUrl}/?magic_token=${token}&email=${encodeURIComponent(cleanEmail)}`;
 
-    await sendMagicLinkEmail(cleanEmail, magicLoginUrl, user.fullName || 'Pemilik Usaha');
+    const mailResult = await sendMagicLinkEmail(
+      cleanEmail,
+      magicLoginUrl,
+      user.fullName || 'Pemilik Usaha'
+    );
 
-    const { passwordHash: _, ...safeUser } = user;
     return res.json({
       success: true,
       message: `Link konfirmasi login resmi telah dikirim dari finsight.offc@gmail.com ke ${cleanEmail}.`,
-      magicToken: token,
-      magicLoginUrl,
+      ...(mailResult.success ? {} : { magicToken: token, magicLoginUrl }),
       senderEmail: SENDER_EMAIL,
-      user: safeUser,
     });
   })
 );
 
-// 4f. AUTH: Verify Magic Token
+// 4f. AUTH: Verify Magic Token (strictly requires unused, valid token in database)
 app.post(
   '/api/auth/verify-magic-token',
   asyncHandler(async (req, res) => {
-    const { token, email } = req.body;
-    if (!token) {
+    const { token, email } = req.body || {};
+    if (!token || typeof token !== 'string') {
       return res.status(400).json({ error: 'Token login tidak valid.' });
     }
 
-    const cleanEmail = (email || '').toLowerCase().trim();
-    const magicRecord = await db.findUnusedMagicLink(token);
+    const cleanEmail = String(email || '').toLowerCase().trim();
+    const magicRecord = await db.findUnusedMagicLink(token.trim());
 
     if (!magicRecord) {
-      const user = cleanEmail ? await db.findUserByEmail(cleanEmail) : null;
-      if (user) {
-        const { passwordHash: _, ...safeUser } = user;
-        return res.json({ success: true, message: 'Berhasil login!', user: safeUser });
-      }
       return res
         .status(400)
         .json({ error: 'Link konfirmasi tidak valid, sudah digunakan, atau kedaluwarsa.' });
+    }
+
+    if (cleanEmail && magicRecord.email.toLowerCase().trim() !== cleanEmail) {
+      return res.status(400).json({ error: 'Link konfirmasi tidak sesuai dengan email tujuan.' });
     }
 
     if (new Date() > new Date(magicRecord.expiresAt)) {
@@ -1021,11 +1266,12 @@ app.post(
     }
 
     const updatedUser = (await db.updateUser(user.id, { isVerified: true })) || user;
-    const { passwordHash: _, ...safeUser } = updatedUser;
+    const sessionToken = createSessionToken(updatedUser);
     return res.json({
       success: true,
       message: 'Selamat datang kembali! Akun terverifikasi.',
-      user: safeUser,
+      user: sanitizeUser(updatedUser),
+      token: sessionToken,
     });
   })
 );
@@ -1040,28 +1286,22 @@ app.get(
       return res.redirect('/?login_error=missing_token');
     }
 
-    const magicRecord = await db.findUnusedMagicLink(token);
-    if (!magicRecord || new Date() > new Date(magicRecord.expiresAt)) {
-      return res.redirect('/?login_error=expired_token');
-    }
-
-    await db.markMagicLinkUsed(magicRecord.id);
-    const user = await db.findUserByEmail(magicRecord.email || email);
-    if (user) {
-      await db.updateUser(user.id, { isVerified: true });
-      return res.redirect(`/?authenticated=true&userId=${encodeURIComponent(user.id)}`);
-    }
-
-    return res.redirect('/?login_error=user_not_found');
+    return res.redirect(
+      `/?magic_token=${encodeURIComponent(token)}${email ? `&email=${encodeURIComponent(email)}` : ''}`
+    );
   })
 );
 
-// 5. AUTH: Recent sent emails inbox log
+// 5. AUTH: Recent sent emails inbox log (restricted to matching authenticated user or admin)
 app.get(
   '/api/auth/inbox-simulator',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const email = (req.query.email as string)?.toLowerCase().trim();
-    const logs = await db.getRecentEmailVerifications(email, 10);
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const requestedEmail = (req.query.email as string)?.toLowerCase().trim();
+    const targetEmail =
+      authUser.role === 'admin' && requestedEmail ? requestedEmail : authUser.email;
+    const logs = await db.getRecentEmailVerifications(targetEmail, 10);
     return res.json({ emails: logs });
   })
 );
@@ -1316,8 +1556,12 @@ Aturan ketat:
 // 7. TRANSACTIONS: Get User Transactions
 app.get(
   '/api/transactions',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = (req.query.userId as string) || 'user_anonymous';
+    const userId = resolveAuthorizedUserId(req, req.query.userId as string | undefined);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses ke data transaksi akun lain ditolak.' });
+    }
     const userTransactions = await db.getTransactionsByUser(userId);
     return res.json({ transactions: userTransactions });
   })
@@ -1326,9 +1570,10 @@ app.get(
 // 8. TRANSACTIONS: Add New Transaction
 app.post(
   '/api/transactions',
+  requireAuth,
   asyncHandler(async (req, res) => {
     const {
-      userId = 'user_anonymous',
+      userId: requestedUserId,
       description,
       category,
       type,
@@ -1340,7 +1585,12 @@ app.post(
       items,
       cartItems,
       receiptImage,
-    } = req.body;
+    } = req.body || {};
+
+    const userId = resolveAuthorizedUserId(req, requestedUserId);
+    if (!userId) {
+      return res.status(403).json({ error: 'Anda tidak berwenang mencatat transaksi untuk akun ini.' });
+    }
 
     if (!description || !amount || !category || !type) {
       return res.status(400).json({
@@ -1421,12 +1671,18 @@ app.post(
 // 9. TRANSACTIONS: Delete
 app.delete(
   '/api/transactions/:id',
+  requireAuth,
   asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const { id } = req.params;
-    const deleted = await db.deleteTransactionById(id);
-    if (!deleted) {
+    const existing = await db.getTransactionById(id);
+    if (!existing) {
       return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
     }
+    if (existing.userId !== authUser.sub && authUser.role !== 'admin') {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus transaksi ini.' });
+    }
+    await db.deleteTransactionById(id);
     return res.json({ success: true, message: 'Transaksi berhasil dihapus.' });
   })
 );
@@ -1434,8 +1690,12 @@ app.delete(
 // 10. PRODUCTS: Catalog Management
 app.get(
   '/api/products',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = (req.query.userId as string) || 'user_anonymous';
+    const userId = resolveAuthorizedUserId(req, req.query.userId as string | undefined);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses ke katalog akun lain ditolak.' });
+    }
     const products = await db.getProductsByUser(userId);
     return res.json({ products });
   })
@@ -1443,16 +1703,22 @@ app.get(
 
 app.post(
   '/api/products',
+  requireAuth,
   asyncHandler(async (req, res) => {
     const {
-      userId = 'user_anonymous',
+      userId: requestedUserId,
       name,
       category,
       costPrice,
       sellingPrice,
       stock,
       unit = 'Pcs',
-    } = req.body;
+    } = req.body || {};
+
+    const userId = resolveAuthorizedUserId(req, requestedUserId);
+    if (!userId) {
+      return res.status(403).json({ error: 'Anda tidak berwenang menambah produk untuk akun ini.' });
+    }
 
     if (!name || !sellingPrice) {
       return res.status(400).json({ error: 'Nama produk dan harga jual wajib diisi.' });
@@ -1477,10 +1743,19 @@ app.post(
 
 app.put(
   '/api/products/:id',
+  requireAuth,
   asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const { id } = req.params;
-    const { name, category, costPrice, sellingPrice, stock, unit } = req.body;
+    const existing = await db.getProductById(id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    }
+    if (existing.userId !== authUser.sub && authUser.role !== 'admin') {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah produk ini.' });
+    }
 
+    const { name, category, costPrice, sellingPrice, stock, unit } = req.body || {};
     const updated = await db.updateProductById(id, {
       name,
       category,
@@ -1500,8 +1775,17 @@ app.put(
 
 app.delete(
   '/api/products/:id',
+  requireAuth,
   asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const { id } = req.params;
+    const existing = await db.getProductById(id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    }
+    if (existing.userId !== authUser.sub && authUser.role !== 'admin') {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus produk ini.' });
+    }
     await db.deleteProductById(id);
     return res.json({ success: true, message: 'Produk berhasil dihapus.' });
   })
@@ -1520,6 +1804,10 @@ app.get(
     }
 
     if (userId) {
+      const claims = verifySessionToken(extractBearerToken(req));
+      if (!claims || (claims.sub !== userId && claims.role !== 'admin')) {
+        return res.status(403).json({ error: 'Akses percakapan pengguna ditolak.' });
+      }
       const threads = await db.getSupportChatsByUser(userId);
       return res.json({ threads });
     }
@@ -1677,16 +1965,11 @@ app.post(
   })
 );
 
-// 12. ADMIN PORTAL ENDPOINTS
+// 12. ADMIN PORTAL ENDPOINTS (strictly Bearer-verified Admin role, never exposes password hashes)
 app.get(
   '/api/admin/overview',
-  asyncHandler(async (req, res) => {
-    const adminId = req.query.adminId as string;
-    const adminUser = adminId ? await db.findUserById(adminId) : null;
-    if (!adminUser || adminUser.role !== 'admin') {
-      return res.status(403).json({ error: 'Akses ditolak. Khusus akun Admin FinSight.' });
-    }
-
+  requireAdminAuth,
+  asyncHandler(async (_req, res) => {
     const [allUsers, allTransactions, allProducts, supportChats] = await Promise.all([
       db.getAllUsers(),
       db.getAllTransactions(),
@@ -1694,7 +1977,7 @@ app.get(
       db.getAllSupportChats(),
     ]);
 
-    const usersWithPasswords = allUsers.map((u) => ({
+    const safeUsers = allUsers.map((u) => ({
       id: u.id,
       email: u.email,
       fullName: u.fullName,
@@ -1705,7 +1988,6 @@ app.get(
       role: u.role,
       isVerified: u.isVerified,
       createdAt: u.createdAt,
-      passwordHash: u.passwordHash,
     }));
 
     const userSummaries = allUsers
@@ -1734,7 +2016,6 @@ app.get(
             role: u.role,
             isVerified: u.isVerified,
             createdAt: u.createdAt,
-            passwordHash: u.passwordHash,
           },
           totalIncome,
           totalExpense,
@@ -1750,7 +2031,7 @@ app.get(
 
     return res.json({
       success: true,
-      users: usersWithPasswords,
+      users: safeUsers,
       userSummaries,
       supportChats,
     });
@@ -1759,9 +2040,10 @@ app.get(
 
 app.post(
   '/api/admin/reset-user-password',
+  requireAdminAuth,
   asyncHandler(async (req, res) => {
-    const { adminId, targetUserId, newPassword } = req.body;
-    if (!adminId || !targetUserId || !newPassword) {
+    const { targetUserId, newPassword } = req.body || {};
+    if (!targetUserId || !newPassword) {
       return res.status(400).json({ error: 'Data tidak lengkap.' });
     }
     const pwErr = validateStrongPassword(String(newPassword));
@@ -1769,17 +2051,12 @@ app.post(
       return res.status(400).json({ error: pwErr });
     }
 
-    const adminUser = await db.findUserById(adminId);
-    if (!adminUser || adminUser.role !== 'admin') {
-      return res.status(403).json({ error: 'Akses ditolak. Khusus Admin.' });
-    }
-
     const target = await db.findUserById(targetUserId);
     if (!target) {
       return res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
     }
 
-    await db.updateUser(target.id, { passwordHash: String(newPassword) });
+    await db.updateUser(target.id, { passwordHash: hashPassword(String(newPassword)) });
 
     return res.json({
       success: true,
@@ -1790,13 +2067,15 @@ app.post(
 
 app.post(
   '/api/admin/chats/reply',
+  requireAdminAuth,
   asyncHandler(async (req, res) => {
-    const { adminId, threadId, replyText, resolve = false } = req.body;
-    if (!adminId || !threadId || !replyText || !String(replyText).trim()) {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const { threadId, replyText, resolve = false } = req.body || {};
+    if (!threadId || !replyText || !String(replyText).trim()) {
       return res.status(400).json({ error: 'Thread ID dan isi balasan wajib diisi.' });
     }
 
-    const adminUser = await db.findUserById(adminId);
+    const adminUser = await db.findUserById(authUser.sub);
     if (!adminUser || adminUser.role !== 'admin') {
       return res.status(403).json({ error: 'Akses ditolak. Khusus Admin.' });
     }
@@ -1826,9 +2105,15 @@ app.post(
 // 12b. USER PROFILE & PASSWORD SETTINGS
 app.put(
   '/api/users/:id/profile',
+  requireAuth,
   asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const userId = req.params.id;
-    const { fullName, businessName, businessType, phone, city, themePreference } = req.body;
+    if (userId !== authUser.sub && authUser.role !== 'admin') {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah profil ini.' });
+    }
+
+    const { fullName, businessName, businessType, phone, city, themePreference } = req.body || {};
 
     let user = await db.findUserById(userId);
     if (!user && userId === 'user_anonymous') {
@@ -1866,20 +2151,25 @@ app.put(
     }
 
     const updated = (await db.updateUser(userId, patch)) || user;
-    const { passwordHash: _, ...safeUser } = updated;
     return res.json({
       success: true,
       message: 'Biodata & pengaturan profil berhasil disimpan.',
-      user: safeUser,
+      user: sanitizeUser(updated),
     });
   })
 );
 
 app.post(
   '/api/users/:id/change-password',
+  requireAuth,
   asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const userId = req.params.id;
-    const { oldPassword, newPassword, confirmNewPassword } = req.body;
+    if (userId !== authUser.sub) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah kata sandi akun lain.' });
+    }
+
+    const { oldPassword, newPassword, confirmNewPassword } = req.body || {};
 
     if (!oldPassword || !newPassword || !confirmNewPassword) {
       return res.status(400).json({
@@ -1892,7 +2182,8 @@ app.post(
       return res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
     }
 
-    if (user.passwordHash !== String(oldPassword)) {
+    const oldCheck = verifyPassword(String(oldPassword), user.passwordHash);
+    if (!oldCheck.valid) {
       return res.status(400).json({
         error: 'Kata sandi lama salah! Masukkan kata sandi saat ini dengan benar.',
       });
@@ -1915,7 +2206,7 @@ app.post(
       return res.status(400).json({ error: pwErr });
     }
 
-    await db.updateUser(user.id, { passwordHash: String(newPassword) });
+    await db.updateUser(user.id, { passwordHash: hashPassword(String(newPassword)) });
     return res.json({
       success: true,
       message: 'Kata sandi berhasil diperbarui dengan aman!',
@@ -1926,8 +2217,12 @@ app.post(
 // 13. NOTIFICATIONS
 app.get(
   '/api/notifications',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = (req.query.userId as string) || 'user_anonymous';
+    const userId = resolveAuthorizedUserId(req, req.query.userId as string | undefined);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses notifikasi akun lain ditolak.' });
+    }
     const notifications = await db.getNotificationsByUser(userId);
     return res.json({ notifications });
   })
@@ -1935,8 +2230,13 @@ app.get(
 
 app.post(
   '/api/notifications/mark-read',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const { userId = 'user_anonymous', notifId } = req.body;
+    const userId = resolveAuthorizedUserId(req, req.body?.userId);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses notifikasi akun lain ditolak.' });
+    }
+    const { notifId } = req.body || {};
     await db.markNotificationsRead(userId, notifId);
     return res.json({ success: true });
   })
@@ -1944,8 +2244,12 @@ app.post(
 
 app.post(
   '/api/notifications/daily-summary',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const { userId = 'user_anonymous' } = req.body;
+    const userId = resolveAuthorizedUserId(req, req.body?.userId);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses ringkasan akun lain ditolak.' });
+    }
     const userTransactions = await db.getTransactionsByUser(userId);
 
     const todayStr = new Date().toISOString().split('T')[0];
@@ -1973,13 +2277,21 @@ app.post(
   })
 );
 
-// 14. REPORTS: Summary & Health across selectable periods
+// 14. REPORTS: Summary & Health across selectable periods or custom calendar dates
 app.get(
   '/api/reports/summary',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = (req.query.userId as string) || 'user_anonymous';
+    const userId = resolveAuthorizedUserId(req, req.query.userId as string | undefined);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses laporan akun lain ditolak.' });
+    }
     const periodParam = (req.query.period as string) || '1m';
-    const periodMeta = getPeriodMeta(periodParam);
+    const startDateParam = req.query.startDate as string | undefined;
+    const endDateParam = req.query.endDate as string | undefined;
+    const labelParam = req.query.label as string | undefined;
+
+    const periodMeta = getPeriodMeta(periodParam, startDateParam, endDateParam, labelParam);
 
     const [userRecord, userTransactions] = await Promise.all([
       db.findUserById(userId),
@@ -1994,7 +2306,13 @@ app.get(
       phone: '-',
     };
 
-    const periodTransactions = filterTransactionsByPeriod(userTransactions, periodMeta.days);
+    const periodTransactions = filterTransactionsByPeriod(
+      userTransactions,
+      periodMeta.days,
+      periodMeta.startDate,
+      periodMeta.endDate,
+      periodMeta.key
+    );
 
     const totalIncome = periodTransactions
       .filter((t) => t.type === 'income')
@@ -2016,7 +2334,13 @@ app.get(
       }
     });
 
-    const health = calculateBusinessHealth(userTransactions, periodMeta.key);
+    const health = calculateBusinessHealth(
+      userTransactions,
+      periodMeta.key,
+      periodMeta.startDate,
+      periodMeta.endDate,
+      periodMeta.label
+    );
 
     return res.json({
       period: periodMeta.key,
@@ -2045,8 +2369,18 @@ app.get(
 // 14b. REPORTS: Full Financial Statements (Laba Rugi, Neraca, Buku Besar SAK EMKM)
 app.get(
   '/api/reports/financial-statements',
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = (req.query.userId as string) || 'user_anonymous';
+    const userId = resolveAuthorizedUserId(req, req.query.userId as string | undefined);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses laporan keuangan akun lain ditolak.' });
+    }
+    const periodParam = (req.query.period as string) || 'all';
+    const startDateParam = req.query.startDate as string | undefined;
+    const endDateParam = req.query.endDate as string | undefined;
+    const labelParam = req.query.label as string | undefined;
+    const periodMeta = getPeriodMeta(periodParam, startDateParam, endDateParam, labelParam);
+
     const userRecord = await db.findUserById(userId);
     const resolvedUserId = userRecord?.id || userId;
     const user = userRecord || {
@@ -2058,10 +2392,18 @@ app.get(
       phone: '-',
     };
 
-    const [userTransactions, userProducts] = await Promise.all([
+    const [allUserTransactions, userProducts] = await Promise.all([
       db.getTransactionsByUser(resolvedUserId),
       db.getProductsByUser(resolvedUserId),
     ]);
+
+    const userTransactions = filterTransactionsByPeriod(
+      allUserTransactions,
+      periodMeta.days,
+      periodMeta.startDate,
+      periodMeta.endDate,
+      periodMeta.key
+    );
 
     const sortedTxs = [...userTransactions].sort(
       (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
@@ -2149,7 +2491,7 @@ app.get(
       totalRevenue > 0 ? Number(((netOperatingIncome / totalRevenue) * 100).toFixed(1)) : 0;
 
     const incomeStatement = {
-      period: new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }),
+      period: periodMeta.label,
       revenue: {
         nonCash: nonCashRevenue,
         cash: cashRevenue,
@@ -2195,7 +2537,7 @@ app.get(
     const totalLiabilitiesAndEquity = totalLiabilities + totalEquity;
 
     const balanceSheet = {
-      period: new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }),
+      period: periodMeta.label,
       assets: {
         cashInHand,
         bankAndNonCash,
@@ -2552,7 +2894,13 @@ app.get(
       };
     });
 
-    const health = calculateBusinessHealth(userTransactions);
+    const health = calculateBusinessHealth(
+      allUserTransactions,
+      periodMeta.key,
+      periodMeta.startDate,
+      periodMeta.endDate,
+      periodMeta.label
+    );
 
     return res.json({
       success: true,
@@ -2581,7 +2929,12 @@ app.get(
 // 15. RESET DEMO DATA (into Supabase, zero local filesystem writes)
 app.post(
   '/api/reset-demo',
-  asyncHandler(async (_req, res) => {
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    if (authUser.role !== 'admin' && authUser.sub !== 'user_anonymous') {
+      return res.status(403).json({ error: 'Hanya akun demo atau Admin yang dapat mereset data contoh.' });
+    }
     await db.resetDatabaseToSeed();
     return res.json({
       success: true,

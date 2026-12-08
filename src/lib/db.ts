@@ -13,6 +13,7 @@ import {
   type DbTokenRecord,
   type DbUser,
 } from './seedData.js';
+import { hashPassword, isPasswordHashed } from './auth.js';
 
 export class DatabaseConfigError extends Error {
   statusCode: number;
@@ -26,15 +27,36 @@ export class DatabaseConfigError extends Error {
 let cachedClient: SupabaseClient | null = null;
 let supabaseSeedPromise: Promise<void> | null = null;
 
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
+}
+
 function getSupabaseCredentials() {
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const supabaseUrl = cleanEnvValue(
+    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
+  );
+  const serviceRoleKey = cleanEnvValue(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY
+  );
   return { supabaseUrl, serviceRoleKey };
 }
 
 export function isSupabaseConfigured(): boolean {
   const { supabaseUrl, serviceRoleKey } = getSupabaseCredentials();
   return Boolean(supabaseUrl && serviceRoleKey);
+}
+
+function withHashedSeedUsers(schema: DbSchema): DbSchema {
+  return {
+    ...schema,
+    users: schema.users.map((u) => ({
+      ...u,
+      passwordHash: isPasswordHashed(u.passwordHash)
+        ? u.passwordHash
+        : hashPassword(u.passwordHash),
+    })),
+  };
 }
 
 // Ephemeral in-memory fallback store initialized from seedData (zero fs reads/writes)
@@ -45,7 +67,7 @@ const globalForDb = globalThis as unknown as {
 
 function getMemoryDb(): DbSchema {
   if (!globalForDb.__finsightMemoryDb) {
-    globalForDb.__finsightMemoryDb = getInitialSeedData();
+    globalForDb.__finsightMemoryDb = withHashedSeedUsers(getInitialSeedData());
   }
   return globalForDb.__finsightMemoryDb;
 }
@@ -72,14 +94,40 @@ export function getSupabaseClient(): SupabaseClient {
   return cachedClient;
 }
 
+function isMissingThemeColumnError(error: any): boolean {
+  const msg = String(error?.message || '');
+  return (
+    (error?.code === 'PGRST204' || msg.includes('schema cache') || msg.includes('column')) &&
+    msg.includes('theme_preference')
+  );
+}
+
 function throwIfDbError(error: any, context: string): never {
   console.error(`[Supabase ${context}]`, error);
   const msg = String(error?.message || '');
-  if (error?.code === 'PGRST205' || msg.includes('schema cache')) {
-    throw new Error(
-      'Tabel database di Supabase belum dibuat atau cache skema belum diperbarui. Pastikan Anda sudah menjalankan isi supabase/schema.sql di SQL Editor pada project Supabase yang sama dengan SUPABASE_URL di Vercel, lalu jalankan: NOTIFY pgrst, \'reload schema\';'
+  const code = String(error?.code || '');
+
+  if (code === 'PGRST205' || msg.includes('schema cache')) {
+    throw new DatabaseConfigError(
+      "Tabel database di Supabase belum dibuat atau cache skema belum diperbarui. Pastikan Anda sudah menjalankan isi supabase/schema.sql di SQL Editor pada project Supabase yang sama dengan SUPABASE_URL di Vercel, lalu jalankan: NOTIFY pgrst, 'reload schema';",
+      503
     );
   }
+
+  if (code === '42501' || msg.toLowerCase().includes('row-level security')) {
+    throw new DatabaseConfigError(
+      'Akses database ditolak oleh kebijakan Row Level Security (RLS). Pastikan environment SUPABASE_SERVICE_ROLE_KEY pada server menggunakan Service Role key (secret), bukan Publishable/Anon key.',
+      503
+    );
+  }
+
+  if (msg.toLowerCase().includes('invalid api key') || code === 'PGRST301') {
+    throw new DatabaseConfigError(
+      'Konfigurasi SUPABASE_SERVICE_ROLE_KEY tidak valid. Periksa Project Settings -> API di dashboard Supabase Anda.',
+      503
+    );
+  }
+
   throw new Error(msg || `Gagal mengakses database (${context}).`);
 }
 
@@ -105,8 +153,8 @@ function mapUserRow(row: any): DbUser {
   };
 }
 
-function toUserRow(user: DbUser) {
-  return {
+function toUserRow(user: DbUser, includeTheme = true) {
+  const row: Record<string, any> = {
     id: user.id,
     email: user.email,
     password_hash: user.passwordHash,
@@ -118,9 +166,12 @@ function toUserRow(user: DbUser) {
     qris_merchant_id: user.qrisMerchantId ?? null,
     is_verified: user.isVerified,
     role: user.role,
-    theme_preference: user.themePreference ?? null,
     created_at: user.createdAt,
   };
+  if (includeTheme && user.themePreference !== undefined) {
+    row.theme_preference = user.themePreference;
+  }
+  return row;
 }
 
 function mapTransactionRow(row: any): Transaction {
@@ -286,14 +337,30 @@ async function ensureSupabaseSeeded(): Promise<void> {
         .from('users')
         .select('id', { count: 'exact', head: true });
 
-      if (error || (count !== null && count > 0)) {
+      if (error) {
+        throwIfDbError(error, 'ensureSupabaseSeeded:check');
+      }
+
+      if (count !== null && count > 0) {
         return;
       }
 
-      const seed = getInitialSeedData();
-      await supabase.from('users').upsert(seed.users.map(toUserRow), { onConflict: 'id' });
+      const seed = withHashedSeedUsers(getInitialSeedData());
+      let { error: usersUpsertErr } = await supabase
+        .from('users')
+        .upsert(seed.users.map((u) => toUserRow(u, true)), { onConflict: 'id' });
+      if (usersUpsertErr && isMissingThemeColumnError(usersUpsertErr)) {
+        const retry = await supabase
+          .from('users')
+          .upsert(seed.users.map((u) => toUserRow(u, false)), { onConflict: 'id' });
+        usersUpsertErr = retry.error;
+      }
+      if (usersUpsertErr) {
+        throwIfDbError(usersUpsertErr, 'ensureSupabaseSeeded:users');
+      }
+
       if (seed.emailVerifications.length > 0) {
-        await supabase.from('email_verifications').upsert(
+        const { error: evErr } = await supabase.from('email_verifications').upsert(
           seed.emailVerifications.map((ev) => ({
             id: ev.id,
             email: ev.email,
@@ -305,31 +372,93 @@ async function ensureSupabaseSeeded(): Promise<void> {
           })),
           { onConflict: 'id' }
         );
+        if (evErr) console.warn('[Supabase Seed email_verifications]', evErr.message);
       }
       if (seed.products.length > 0) {
-        await supabase.from('products').upsert(seed.products.map(toProductRow), { onConflict: 'id' });
+        const { error: prodErr } = await supabase
+          .from('products')
+          .upsert(seed.products.map(toProductRow), { onConflict: 'id' });
+        if (prodErr) console.warn('[Supabase Seed products]', prodErr.message);
       }
       if (seed.transactions.length > 0) {
-        await supabase
+        const { error: txErr } = await supabase
           .from('transactions')
           .upsert(seed.transactions.map(toTransactionRow), { onConflict: 'id' });
+        if (txErr) console.warn('[Supabase Seed transactions]', txErr.message);
       }
       if (seed.notifications.length > 0) {
-        await supabase
+        const { error: notifErr } = await supabase
           .from('notifications')
           .upsert(seed.notifications.map(toNotificationRow), { onConflict: 'id' });
+        if (notifErr) console.warn('[Supabase Seed notifications]', notifErr.message);
       }
       if (seed.supportChats.length > 0) {
-        await supabase
+        const { error: chatErr } = await supabase
           .from('support_chats')
           .upsert(seed.supportChats.map(toSupportChatRow), { onConflict: 'id' });
+        if (chatErr) console.warn('[Supabase Seed support_chats]', chatErr.message);
       }
     } catch (err) {
+      supabaseSeedPromise = null;
+      if (err instanceof DatabaseConfigError) {
+        throw err;
+      }
       console.warn('[Supabase AutoSeed Warning]:', err);
     }
   })();
 
   return supabaseSeedPromise;
+}
+
+export async function testDatabaseConnection(): Promise<{
+  mode: 'supabase' | 'memory';
+  ok: boolean;
+  userCount: number;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured()) {
+    return {
+      mode: 'memory',
+      ok: true,
+      userCount: getMemoryDb().users.length,
+    };
+  }
+  try {
+    await ensureSupabaseSeeded();
+    const supabase = getSupabaseClient();
+    const { count, error } = await supabase
+      .from('users')
+      .select('id', { count: 'exact', head: true });
+    if (error) throwIfDbError(error, 'healthCheck');
+    return {
+      mode: 'supabase',
+      ok: true,
+      userCount: Number(count || 0),
+    };
+  } catch (err: any) {
+    return {
+      mode: 'supabase',
+      ok: false,
+      userCount: 0,
+      error: err?.message || 'Gagal terhubung ke database Supabase.',
+    };
+  }
+}
+
+export function normalizePhoneDigits(phone: string): string {
+  const digits = String(phone || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('62') && digits.length >= 10) {
+    return '0' + digits.slice(2);
+  }
+  if (digits.startsWith('8') && digits.length >= 9) {
+    return '0' + digits;
+  }
+  return digits;
+}
+
+function escapeIlikePattern(val: string): string {
+  return val.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 // -----------------------------------------------------------------------------
@@ -365,15 +494,17 @@ export async function findUserById(userId: string): Promise<DbUser | null> {
 
 export async function findUserByEmail(email: string): Promise<DbUser | null> {
   const cleanEmail = email.toLowerCase().trim();
+  if (!cleanEmail) return null;
   if (!isSupabaseConfigured()) {
-    return getMemoryDb().users.find((u) => u.email.toLowerCase() === cleanEmail) || null;
+    return getMemoryDb().users.find((u) => u.email.toLowerCase().trim() === cleanEmail) || null;
   }
   await ensureSupabaseSeeded();
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('users')
     .select('*')
-    .eq('email', cleanEmail)
+    .ilike('email', escapeIlikePattern(cleanEmail))
+    .limit(1)
     .maybeSingle();
   if (error) throwIfDbError(error, 'findUserByEmail');
   return data ? mapUserRow(data) : null;
@@ -381,25 +512,29 @@ export async function findUserByEmail(email: string): Promise<DbUser | null> {
 
 export async function findUserByEmailOrPhone(input: string): Promise<DbUser | null> {
   const cleanInput = input.toLowerCase().trim();
+  if (!cleanInput) return null;
   const lookupEmail = cleanInput === 'anonymous' ? 'anonymous@finsight.id' : cleanInput;
 
   const byEmail = await findUserByEmail(lookupEmail);
   if (byEmail) return byEmail;
 
-  const cleanPhone = cleanInput.replace(/[^0-9]/g, '');
-  if (cleanPhone.length < 8) return null;
+  const normalizedTarget = normalizePhoneDigits(cleanInput);
+  if (normalizedTarget.length < 8) return null;
 
   const allUsers = await getAllUsers();
-  return allUsers.find((u) => u.phone && u.phone.replace(/[^0-9]/g, '') === cleanPhone) || null;
+  return (
+    allUsers.find((u) => u.phone && normalizePhoneDigits(u.phone) === normalizedTarget) || null
+  );
 }
 
 export async function isPhoneRegistered(phone: string, excludeUserId?: string): Promise<boolean> {
-  const cleanPhone = phone.replace(/[^0-9]/g, '');
-  if (!cleanPhone) return false;
+  const normalizedTarget = normalizePhoneDigits(phone);
+  if (!normalizedTarget) return false;
 
   if (!isSupabaseConfigured()) {
     return getMemoryDb().users.some(
-      (u) => u.id !== excludeUserId && u.phone && u.phone.replace(/[^0-9]/g, '') === cleanPhone
+      (u) =>
+        u.id !== excludeUserId && u.phone && normalizePhoneDigits(u.phone) === normalizedTarget
     );
   }
 
@@ -412,22 +547,39 @@ export async function isPhoneRegistered(phone: string, excludeUserId?: string): 
     (row: any) =>
       row.id !== excludeUserId &&
       row.phone &&
-      String(row.phone).replace(/[^0-9]/g, '') === cleanPhone
+      normalizePhoneDigits(String(row.phone)) === normalizedTarget
   );
 }
 
 export async function createUser(user: DbUser): Promise<DbUser> {
+  const normalizedUser: DbUser = {
+    ...user,
+    email: user.email.toLowerCase().trim(),
+    passwordHash: isPasswordHashed(user.passwordHash)
+      ? user.passwordHash
+      : hashPassword(user.passwordHash),
+  };
+
   if (!isSupabaseConfigured()) {
-    getMemoryDb().users.push(user);
-    return user;
+    getMemoryDb().users.push(normalizedUser);
+    return normalizedUser;
   }
   await ensureSupabaseSeeded();
   const supabase = getSupabaseClient();
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('users')
-    .insert(toUserRow(user))
+    .insert(toUserRow(normalizedUser, true))
     .select('*')
     .single();
+  if (error && isMissingThemeColumnError(error)) {
+    const retry = await supabase
+      .from('users')
+      .insert(toUserRow(normalizedUser, false))
+      .select('*')
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
   if (error) throwIfDbError(error, 'createUser');
   return mapUserRow(data);
 }
@@ -448,6 +600,13 @@ export async function updateUser(
     >
   >
 ): Promise<DbUser | null> {
+  const safePasswordHash =
+    patch.passwordHash !== undefined
+      ? isPasswordHashed(patch.passwordHash)
+        ? patch.passwordHash
+        : hashPassword(patch.passwordHash)
+      : undefined;
+
   if (!isSupabaseConfigured()) {
     const user = getMemoryDb().users.find((u) => u.id === userId);
     if (!user) return null;
@@ -457,7 +616,7 @@ export async function updateUser(
     if (patch.phone !== undefined) user.phone = patch.phone;
     if (patch.city !== undefined) user.city = patch.city;
     if (patch.isVerified !== undefined) user.isVerified = patch.isVerified;
-    if (patch.passwordHash !== undefined) user.passwordHash = patch.passwordHash;
+    if (safePasswordHash !== undefined) user.passwordHash = safePasswordHash;
     if (patch.themePreference !== undefined) user.themePreference = patch.themePreference;
     return user;
   }
@@ -471,35 +630,71 @@ export async function updateUser(
   if (patch.phone !== undefined) updatePayload.phone = patch.phone;
   if (patch.city !== undefined) updatePayload.city = patch.city;
   if (patch.isVerified !== undefined) updatePayload.is_verified = patch.isVerified;
-  if (patch.passwordHash !== undefined) updatePayload.password_hash = patch.passwordHash;
+  if (safePasswordHash !== undefined) updatePayload.password_hash = safePasswordHash;
   if (patch.themePreference !== undefined) updatePayload.theme_preference = patch.themePreference;
 
-  const { data, error } = await supabase
+  if (Object.keys(updatePayload).length === 0) {
+    return findUserById(userId);
+  }
+
+  let { data, error } = await supabase
     .from('users')
     .update(updatePayload)
     .eq('id', userId)
     .select('*')
     .maybeSingle();
+  if (error && isMissingThemeColumnError(error)) {
+    delete updatePayload.theme_preference;
+    if (Object.keys(updatePayload).length === 0) {
+      return findUserById(userId);
+    }
+    const retry = await supabase
+      .from('users')
+      .update(updatePayload)
+      .eq('id', userId)
+      .select('*')
+      .maybeSingle();
+    data = retry.data;
+    error = retry.error;
+  }
   if (error) throwIfDbError(error, 'updateUser');
   return data ? mapUserRow(data) : null;
 }
 
 export async function ensureSeedAccountByEmail(email: string): Promise<DbUser | null> {
   const clean = email.toLowerCase().trim();
-  const existing = await findUserByEmail(clean);
-  if (existing) return existing;
+  const existingByEmail = await findUserByEmail(clean);
+  if (existingByEmail) return existingByEmail;
 
   const seedMatch = getInitialSeedData().users.find((u) => u.email.toLowerCase() === clean);
   if (!seedMatch) return null;
-  return createUser(seedMatch);
+
+  const existingById = await findUserById(seedMatch.id);
+  if (existingById) return existingById;
+
+  try {
+    return await createUser(seedMatch);
+  } catch (err: any) {
+    const recovered = (await findUserByEmail(clean)) || (await findUserById(seedMatch.id));
+    if (recovered) return recovered;
+    throw err;
+  }
 }
 
 export async function ensureDefaultAnonymousUser(): Promise<DbUser> {
-  const existing = await findUserById('user_anonymous');
+  const existing =
+    (await findUserById('user_anonymous')) || (await findUserByEmail('anonymous@finsight.id'));
   if (existing) return existing;
 
   const seedAnon = getInitialSeedData().users.find((u) => u.id === 'user_anonymous')!;
-  return createUser(seedAnon);
+  try {
+    return await createUser(seedAnon);
+  } catch (err: any) {
+    const recovered =
+      (await findUserById('user_anonymous')) || (await findUserByEmail('anonymous@finsight.id'));
+    if (recovered) return recovered;
+    throw err;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -739,6 +934,20 @@ export async function createTransaction(tx: Transaction): Promise<Transaction> {
   return mapTransactionRow(data);
 }
 
+export async function getTransactionById(id: string): Promise<Transaction | null> {
+  if (!isSupabaseConfigured()) {
+    return getMemoryDb().transactions.find((t) => t.id === id) || null;
+  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('transactions')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+  if (error) throwIfDbError(error, 'getTransactionById');
+  return data ? mapTransactionRow(data) : null;
+}
+
 export async function deleteTransactionById(id: string): Promise<boolean> {
   if (!isSupabaseConfigured()) {
     const mem = getMemoryDb();
@@ -833,6 +1042,20 @@ export async function updateProductById(
     .select('*')
     .maybeSingle();
   if (error) throwIfDbError(error, 'updateProductById');
+  return data ? mapProductRow(data) : null;
+}
+
+export async function getProductById(id: string): Promise<ProductItem | null> {
+  if (!isSupabaseConfigured()) {
+    return getMemoryDb().products.find((p) => p.id === id) || null;
+  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('products')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+  if (error) throwIfDbError(error, 'getProductById');
   return data ? mapProductRow(data) : null;
 }
 
@@ -1042,7 +1265,7 @@ export async function upsertSupportChat(
 // -----------------------------------------------------------------------------
 
 export async function resetDatabaseToSeed(): Promise<void> {
-  const seed = getInitialSeedData();
+  const seed = withHashedSeedUsers(getInitialSeedData());
 
   if (!isSupabaseConfigured()) {
     globalForDb.__finsightMemoryDb = seed;
@@ -1065,7 +1288,15 @@ export async function resetDatabaseToSeed(): Promise<void> {
     if (error) throwIfDbError(error, `resetDatabaseToSeed:clear_${table}`);
   }
 
-  const { error: usersErr } = await supabase.from('users').insert(seed.users.map(toUserRow));
+  let { error: usersErr } = await supabase
+    .from('users')
+    .insert(seed.users.map((u) => toUserRow(u, true)));
+  if (usersErr && isMissingThemeColumnError(usersErr)) {
+    const retry = await supabase
+      .from('users')
+      .insert(seed.users.map((u) => toUserRow(u, false)));
+    usersErr = retry.error;
+  }
   if (usersErr) throwIfDbError(usersErr, 'resetDatabaseToSeed:users');
 
   if (seed.emailVerifications.length > 0) {
