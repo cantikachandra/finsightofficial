@@ -136,6 +136,30 @@ CREATE TABLE IF NOT EXISTS public.password_resets (
 
 CREATE INDEX IF NOT EXISTS idx_password_resets_token ON public.password_resets (token);
 
+-- 9. Tabel Pembayaran QRIS Akses Unduh Laporan Keuangan Excel
+CREATE TABLE IF NOT EXISTS public.report_payments (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  user_name TEXT NOT NULL,
+  user_email TEXT NOT NULL,
+  business_name TEXT NOT NULL DEFAULT 'Usaha Mandiri',
+  amount NUMERIC(15, 2) NOT NULL DEFAULT 10000,
+  payment_method TEXT NOT NULL DEFAULT 'QRIS',
+  payer_name TEXT,
+  payment_note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  admin_note TEXT,
+  verified_by TEXT,
+  verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_report_payments_user_id
+  ON public.report_payments (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_report_payments_status
+  ON public.report_payments (status, created_at DESC);
+
 -- =============================================================================
 -- Keamanan Row Level Security (RLS)
 -- Backend Vercel Serverless Functions menggunakan SUPABASE_SERVICE_ROLE_KEY
@@ -150,6 +174,7 @@ ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.support_chats ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.magic_links ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.password_resets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.report_payments ENABLE ROW LEVEL SECURITY;
 
 -- Segarkan cache skema PostgREST agar tabel langsung terbaca oleh API
 NOTIFY pgrst, 'reload schema';

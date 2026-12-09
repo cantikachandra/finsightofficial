@@ -1,6 +1,7 @@
 import type {
   NotificationItem,
   ProductItem,
+  ReportPaymentRequest,
   SupportChatThread,
   Transaction,
 } from '../types/index.js';
@@ -49,6 +50,7 @@ export interface DbSchema {
   supportChats: SupportChatThread[];
   magicLinks: DbTokenRecord[];
   passwordResets: DbTokenRecord[];
+  reportPayments: ReportPaymentRequest[];
 }
 
 function toIsoDateParts(d: Date): string {
@@ -1919,5 +1921,6 @@ export function getInitialSeedData(): DbSchema {
     supportChats,
     magicLinks: [],
     passwordResets: [],
+    reportPayments: [],
   };
 }

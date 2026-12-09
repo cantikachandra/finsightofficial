@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
   KeyRound,
@@ -13,23 +13,44 @@ import {
   CheckCircle2,
   AlertCircle,
   Lock,
+  QrCode,
+  Clock,
+  BellRing,
+  XCircle,
 } from 'lucide-react';
-import { AdminUserFinancialSummary, SupportChatThread, User } from '../types';
+import {
+  AdminUserFinancialSummary,
+  NotificationItem,
+  ReportPaymentRequest,
+  SupportChatThread,
+  User,
+} from '../types';
 import { formatRupiah } from '../utils/exportReport';
 import { checkPasswordStrength } from '../utils/password';
 import { FundingReadyReportModal } from './FundingReadyReportModal';
 import { apiFetch, parseApiResponse } from '../utils/api';
+import { playAlertSound } from '../utils/notification';
 
 interface AdminDashboardProps {
   adminUser: User;
   onLogout: () => void;
+  onNotificationsSync?: (notifications: NotificationItem[]) => void;
 }
 
-export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => {
-  const [activeTab, setActiveTab] = useState<'accounts' | 'reports' | 'chats'>('accounts');
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  adminUser,
+  onNotificationsSync,
+}) => {
+  const [activeTab, setActiveTab] = useState<'accounts' | 'payments' | 'reports' | 'chats'>('accounts');
   const [users, setUsers] = useState<User[]>([]);
   const [userSummaries, setUserSummaries] = useState<AdminUserFinancialSummary[]>([]);
   const [supportChats, setSupportChats] = useState<SupportChatThread[]>([]);
+  const [reportPayments, setReportPayments] = useState<ReportPaymentRequest[]>([]);
+  const [paymentFilter, setPaymentFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>('pending');
+  const [verifyingPaymentId, setVerifyingPaymentId] = useState<string | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<ReportPaymentRequest | null>(null);
+  const [rejectNoteInput, setRejectNoteInput] = useState('');
+  const prevPendingCountRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
@@ -61,6 +82,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
       }
       setUsers(data.users || []);
       setUserSummaries(data.userSummaries || []);
+      const payments: ReportPaymentRequest[] = data.reportPayments || [];
+      setReportPayments(payments);
+      const nextPendingCount = payments.filter((p) => p.status === 'pending').length;
+      if (
+        prevPendingCountRef.current !== null &&
+        nextPendingCount > prevPendingCountRef.current
+      ) {
+        playAlertSound();
+      }
+      prevPendingCountRef.current = nextPendingCount;
+
+      if (onNotificationsSync && Array.isArray(data.adminNotifications)) {
+        onNotificationsSync(data.adminNotifications);
+      }
+
       const chats: SupportChatThread[] = data.supportChats || [];
       setSupportChats(chats);
       if (!selectedThreadId && chats.length > 0) {
@@ -144,6 +180,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
     [userSummaries]
   );
 
+  const pendingPayments = useMemo(
+    () => reportPayments.filter((p) => p.status === 'pending'),
+    [reportPayments]
+  );
+
+  const filteredReportPayments = useMemo(() => {
+    if (paymentFilter === 'all') return reportPayments;
+    return reportPayments.filter((p) => p.status === paymentFilter);
+  }, [reportPayments, paymentFilter]);
+
+  const handleVerifyReportPayment = async (
+    payment: ReportPaymentRequest,
+    decision: 'approved' | 'rejected',
+    adminNote?: string
+  ) => {
+    setVerifyingPaymentId(payment.id);
+    setErrorMsg(null);
+    setActionMsg(null);
+    try {
+      const res = await apiFetch(
+        `/api/admin/report-payments/${encodeURIComponent(payment.id)}/verify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            decision,
+            adminNote: adminNote || '',
+          }),
+        }
+      );
+      const data = await parseApiResponse(res);
+      if (!res.ok) {
+        throw new Error(data.error || 'Gagal memverifikasi pembayaran.');
+      }
+      setActionMsg(data.message);
+      setRejectTarget(null);
+      setRejectNoteInput('');
+      await loadOverview(true);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setVerifyingPaymentId(null);
+    }
+  };
+
   const handleSendReply = async (e: React.FormEvent, resolve = false) => {
     e.preventDefault();
     if (!selectedThread || !replyText.trim()) return;
@@ -200,28 +281,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
         </button>
       </div>
 
+      {/* Live Payment Notification Alert Banner when Customers Confirm QRIS Rp 10.000 */}
+      {pendingPayments.length > 0 && (
+        <div className="bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-600 text-white flex items-center justify-center shrink-0">
+              <BellRing className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-xs sm:text-sm font-extrabold text-amber-950 dark:text-amber-100">
+                Notifikasi Sudah Bayar QRIS ({pendingPayments.length} Customer Menunggu Verifikasi)
+              </div>
+              <p className="text-xs text-amber-900/80 dark:text-amber-200/90">
+                {pendingPayments
+                  .slice(0, 3)
+                  .map((p) => `${p.userName} (${p.businessName})`)
+                  .join(', ')}
+                {pendingPayments.length > 3 ? ` +${pendingPayments.length - 3} lainnya` : ''} telah mengonfirmasi pembayaran{' '}
+                <span className="font-mono font-bold">Rp 10.000</span> via QRIS dan menunggu verifikasi untuk mengunduh laporan Excel.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {pendingPayments.length === 1 && (
+              <button
+                type="button"
+                disabled={verifyingPaymentId === pendingPayments[0].id}
+                onClick={() => handleVerifyReportPayment(pendingPayments[0], 'approved')}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Verifikasi Sekarang</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('payments');
+                setPaymentFilter('pending');
+              }}
+              className="px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>Buka Daftar Verifikasi ({pendingPayments.length})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800">
           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between">
-            <span>Total Akun Terdaftar</span>
+            <span>Total Akun &amp; UMKM</span>
             <Users className="w-4 h-4 text-blue-600 dark:text-blue-400" />
           </div>
           <div className="text-2xl font-black font-mono text-slate-900 dark:text-white mt-1.5 tabular-nums">
             {users.length}
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">Termasuk owner &amp; tamu</div>
+          <div className="text-[11px] text-slate-400 mt-1">{userSummaries.length} usaha UMKM aktif</div>
         </div>
 
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800">
           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between">
-            <span>Usaha UMKM Aktif</span>
-            <Store className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <span>Verifikasi Bayar QRIS</span>
+            <QrCode className="w-4 h-4 text-amber-600 dark:text-amber-400" />
           </div>
-          <div className="text-2xl font-black font-mono text-slate-900 dark:text-white mt-1.5 tabular-nums">
-            {userSummaries.length}
+          <div className="text-2xl font-black font-mono text-amber-700 dark:text-amber-400 mt-1.5 tabular-nums">
+            {pendingPayments.length}
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">Dengan pembukuan berjalan</div>
+          <div className="text-[11px] text-slate-400 mt-1">
+            Menunggu verifikasi &middot; Rp 10.000/akun
+          </div>
         </div>
 
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800">
@@ -238,7 +370,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800">
           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between">
             <span>Chat Menunggu Balasan</span>
-            <MessageSquare className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <MessageSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
           </div>
           <div className="text-2xl font-black font-mono text-slate-900 dark:text-white mt-1.5 tabular-nums">
             {unreadChatsCount}
@@ -278,6 +410,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
 
         <button
           type="button"
+          onClick={() => setActiveTab('payments')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+            activeTab === 'payments'
+              ? 'bg-blue-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <QrCode className="w-4 h-4" />
+          <span>2. Verifikasi Bayar QRIS ({reportPayments.length})</span>
+          {pendingPayments.length > 0 && (
+            <span className="px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-mono font-bold tabular-nums">
+              {pendingPayments.length} Baru
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveTab('reports')}
           className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
             activeTab === 'reports'
@@ -286,7 +436,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
           }`}
         >
           <FileSpreadsheet className="w-4 h-4" />
-          <span>2. Laporan Keuangan Pengguna ({userSummaries.length})</span>
+          <span>3. Laporan Keuangan Pengguna ({userSummaries.length})</span>
         </button>
 
         <button
@@ -299,7 +449,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
           }`}
         >
           <MessageSquare className="w-4 h-4" />
-          <span>3. Inbox Chatbot &amp; Bantuan User ({supportChats.length})</span>
+          <span>4. Inbox Chatbot &amp; Bantuan User ({supportChats.length})</span>
         </button>
       </div>
 
@@ -385,6 +535,153 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: VERIFIKASI PEMBAYARAN QRIS (RP 10.000) */}
+      {activeTab === 'payments' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Verifikasi Pembayaran QRIS Akses Unduh Laporan Excel (Rp 10.000)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Periksa mutasi QRIS Rp 10.000 dari customer, lalu klik &quot;Verifikasi &amp; Buka Akses&quot; agar customer dapat mengunduh Laporan Keuangan Excel (.XLSX).
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl shrink-0">
+              {(
+                [
+                  { key: 'pending', label: `Menunggu (${pendingPayments.length})` },
+                  { key: 'approved', label: 'Terverifikasi' },
+                  { key: 'rejected', label: 'Ditolak' },
+                  { key: 'all', label: 'Semua' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setPaymentFilter(tab.key)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                    paymentFilter === tab.key
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 uppercase font-bold text-[10px] tracking-wider border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-3 px-4">Customer &amp; Usaha UMKM</th>
+                  <th className="py-3 px-4">Nominal &amp; Metode</th>
+                  <th className="py-3 px-4">Pengirim &amp; Catatan</th>
+                  <th className="py-3 px-4">Waktu Konfirmasi</th>
+                  <th className="py-3 px-4">Status Verifikasi</th>
+                  <th className="py-3 px-4 text-right">Aksi Admin</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredReportPayments.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-xs text-slate-400">
+                      Belum ada data konfirmasi pembayaran QRIS pada filter ini.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredReportPayments.map((p) => (
+                    <tr key={p.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50">
+                      <td className="py-3 px-4">
+                        <div className="font-bold text-slate-900 dark:text-white">{p.userName}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {p.businessName} &middot; <span className="font-mono">{p.userEmail}</span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <div className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                          {formatRupiah(p.amount)}
+                        </div>
+                        <div className="text-[11px] text-blue-700 dark:text-blue-400 font-semibold">
+                          {p.paymentMethod}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-slate-800 dark:text-slate-200">
+                          {p.payerName || p.userName}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {p.paymentNote || '-'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {new Date(p.createdAt).toLocaleString('id-ID')}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {p.status === 'approved' ? (
+                          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>Terverifikasi</span>
+                          </div>
+                        ) : p.status === 'rejected' ? (
+                          <div>
+                            <div className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-700 dark:text-rose-400">
+                              <XCircle className="w-4 h-4 shrink-0" />
+                              <span>Ditolak</span>
+                            </div>
+                            {p.adminNote && (
+                              <div className="text-[10px] text-slate-500 mt-0.5 max-w-[180px] truncate">
+                                {p.adminNote}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-400">
+                            <Clock className="w-4 h-4 shrink-0" />
+                            <span>Menunggu Verifikasi</span>
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {p.status !== 'approved' && (
+                            <button
+                              type="button"
+                              disabled={verifyingPaymentId === p.id}
+                              onClick={() => handleVerifyReportPayment(p, 'approved')}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Verifikasi &amp; Buka Akses</span>
+                            </button>
+                          )}
+                          {p.status !== 'rejected' && (
+                            <button
+                              type="button"
+                              disabled={verifyingPaymentId === p.id}
+                              onClick={() => {
+                                setRejectTarget(p);
+                                setRejectNoteInput('');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/70 text-rose-700 dark:text-rose-300 text-[11px] font-bold cursor-pointer"
+                            >
+                              Tolak
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -716,6 +1013,58 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminUser }) => 
                 className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
               >
                 {resetting ? 'Menyimpan...' : 'Simpan Kata Sandi Baru'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Inline Reject Payment Modal */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleVerifyReportPayment(rejectTarget, 'rejected', rejectNoteInput.trim());
+            }}
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Tolak Konfirmasi Pembayaran QRIS
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Customer: <b>{rejectTarget.userName}</b> ({rejectTarget.businessName})
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Alasan Penolakan (Opsional)
+              </label>
+              <input
+                type="text"
+                value={rejectNoteInput}
+                onChange={(e) => setRejectNoteInput(e.target.value)}
+                placeholder="Contoh: Dana Rp 10.000 belum masuk ke mutasi QRIS"
+                maxLength={250}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-600"
+                autoFocus
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={verifyingPaymentId === rejectTarget.id}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+              >
+                {verifyingPaymentId === rejectTarget.id ? 'Memproses...' : 'Tolak Pembayaran'}
               </button>
             </div>
           </form>

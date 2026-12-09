@@ -24,6 +24,10 @@ import {
   FileText,
   Scale,
   Calendar,
+  Clock,
+  Lock,
+  QrCode,
+  AlertCircle,
 } from 'lucide-react';
 import { buildGeneralLedger } from './utils/generalLedger';
 
@@ -36,6 +40,7 @@ import {
   CashflowForecast,
   TimelineFilter,
   ReceiptPayload,
+  ReportPaymentRequest,
 } from './types';
 
 import { Navbar } from './components/Navbar';
@@ -53,6 +58,7 @@ import { ProfileSettingsModal } from './components/ProfileSettingsModal';
 import { SupportChatbotWidget } from './components/SupportChatbotWidget';
 import { ReceiptPrintModal } from './components/ReceiptPrintModal';
 import { TimelineCalendarPicker } from './components/TimelineCalendarPicker';
+import { ReportPaymentModal } from './components/ReportPaymentModal';
 import { downloadCsvReport, formatRupiah } from './utils/exportReport';
 import { transactionToReceiptPayload } from './utils/thermalPrint';
 import { apiFetch, clearAuthToken, setAuthToken } from './utils/api';
@@ -95,6 +101,15 @@ export default function App() {
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [receiptToPrint, setReceiptToPrint] = useState<ReceiptPayload | null>(null);
   const [confirmDeleteTxId, setConfirmDeleteTxId] = useState<string | null>(null);
+  const [reportPaymentStatus, setReportPaymentStatus] = useState<
+    'unpaid' | 'pending' | 'approved' | 'rejected'
+  >('unpaid');
+  const [latestReportPayment, setLatestReportPayment] = useState<ReportPaymentRequest | null>(null);
+  const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
+  const [pendingDownloadTarget, setPendingDownloadTarget] = useState<{
+    txs: Transaction[];
+    timeline: TimelineFilter;
+  } | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -113,18 +128,20 @@ export default function App() {
 
     try {
       setLoading(true);
-      const [txRes, prodRes, notifRes, reportRes] = await Promise.all([
+      const [txRes, prodRes, notifRes, reportRes, paymentRes] = await Promise.all([
         apiFetch(`/api/transactions?userId=${encodeURIComponent(targetUserId)}`),
         apiFetch(`/api/products?userId=${encodeURIComponent(targetUserId)}`),
         apiFetch(`/api/notifications?userId=${encodeURIComponent(targetUserId)}`),
         apiFetch(buildSummaryQueryFromTimeline(targetUserId, targetTimeline)),
+        apiFetch(`/api/report-payments/status?userId=${encodeURIComponent(targetUserId)}`),
       ]);
 
-      const [txData, prodData, notifData, reportData] = await Promise.all([
+      const [txData, prodData, notifData, reportData, paymentData] = await Promise.all([
         txRes.json(),
         prodRes.json(),
         notifRes.json(),
         reportRes.json(),
+        paymentRes.json(),
       ]);
 
       if (txRes.ok && txData.transactions) setTransactions(txData.transactions);
@@ -133,6 +150,10 @@ export default function App() {
       if (reportRes.ok && reportData.health) {
         setHealth(reportData.health);
         setForecast(reportData.health.forecast);
+      }
+      if (paymentRes.ok && paymentData.status) {
+        setReportPaymentStatus(paymentData.status);
+        setLatestReportPayment(paymentData.payment || null);
       }
     } catch (err) {
       console.error('Failed to load FinSight data', err);
@@ -191,6 +212,36 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    if (!currentUser || currentUser.role === 'admin' || reportPaymentStatus !== 'pending') {
+      return;
+    }
+    const interval = setInterval(async () => {
+      try {
+        const res = await apiFetch(
+          `/api/report-payments/status?userId=${encodeURIComponent(currentUser.id)}`
+        );
+        const data = await res.json();
+        if (res.ok && data.status) {
+          setReportPaymentStatus(data.status);
+          setLatestReportPayment(data.payment || null);
+          if (data.status === 'approved' || data.status === 'rejected') {
+            const notifRes = await apiFetch(
+              `/api/notifications?userId=${encodeURIComponent(currentUser.id)}`
+            );
+            const notifData = await notifRes.json();
+            if (notifRes.ok && notifData.notifications) {
+              setNotifications(notifData.notifications);
+            }
+          }
+        }
+      } catch {
+        // Non-blocking background poll
+      }
+    }, 6000);
+    return () => clearInterval(interval);
+  }, [currentUser?.id, currentUser?.role, reportPaymentStatus]);
+
   const handleLoginSuccess = (user: User, token?: string) => {
     setAuthToken(token || null);
     setCurrentUser(user);
@@ -200,6 +251,9 @@ export default function App() {
     setActiveTab('dashboard');
     if (user.role !== 'admin') {
       fetchData(user.id);
+    } else {
+      setReportPaymentStatus('approved');
+      setLatestReportPayment(null);
     }
   };
 
@@ -217,12 +271,49 @@ export default function App() {
   const handleLogout = () => {
     clearAuthToken();
     setIsProfileModalOpen(false);
+    setIsPaymentModalOpen(false);
+    setPendingDownloadTarget(null);
+    setReportPaymentStatus('unpaid');
+    setLatestReportPayment(null);
     setTransactions([]);
     setProducts([]);
     setNotifications([]);
     setHealth(null);
     setForecast(null);
     setCurrentUser(null);
+  };
+
+  const handleRequestExcelDownload = async (
+    txList: Transaction[],
+    targetTimeline: TimelineFilter
+  ) => {
+    if (!currentUser) return;
+    if (currentUser.role === 'admin') {
+      downloadCsvReport(txList, currentUser, health, null, null, targetTimeline);
+      return;
+    }
+
+    try {
+      const res = await apiFetch('/api/report-payments/authorize-download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok && data.authorized) {
+        setReportPaymentStatus('approved');
+        if (data.payment) setLatestReportPayment(data.payment);
+        downloadCsvReport(txList, currentUser, health, null, null, targetTimeline);
+        return;
+      }
+      setReportPaymentStatus(data.status || 'unpaid');
+      setLatestReportPayment(data.payment || null);
+      setPendingDownloadTarget({ txs: txList, timeline: targetTimeline });
+      setIsPaymentModalOpen(true);
+    } catch {
+      setPendingDownloadTarget({ txs: txList, timeline: targetTimeline });
+      setIsPaymentModalOpen(true);
+    }
   };
 
   const handleMarkNotificationRead = async (id?: string) => {
@@ -335,7 +426,7 @@ export default function App() {
       <div className="min-h-screen bg-slate-50/80 dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col font-sans transition-colors">
         <Navbar
           user={currentUser}
-          notifications={[]}
+          notifications={notifications}
           health={null}
           theme={theme}
           onToggleTheme={handleToggleTheme}
@@ -347,10 +438,14 @@ export default function App() {
           onOpenAuthModal={() => {}}
           onLogout={handleLogout}
           onRefreshData={() => {}}
-          onMarkNotificationRead={() => {}}
+          onMarkNotificationRead={handleMarkNotificationRead}
         />
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
-          <AdminDashboard adminUser={currentUser} onLogout={handleLogout} />
+          <AdminDashboard
+            adminUser={currentUser}
+            onLogout={handleLogout}
+            onNotificationsSync={setNotifications}
+          />
         </main>
         <ProfileSettingsModal
           isOpen={isProfileModalOpen}
@@ -549,11 +644,21 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => downloadCsvReport(timelineTransactions, currentUser, health, null, null, timeline)}
+                  onClick={() => handleRequestExcelDownload(timelineTransactions, timeline)}
                   className="px-3.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white transition-colors cursor-pointer flex items-center gap-1.5"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  Unduh Excel ({timeline.label})
+                  {reportPaymentStatus === 'pending' ? (
+                    <Clock className="w-3.5 h-3.5 text-amber-200" />
+                  ) : reportPaymentStatus !== 'approved' ? (
+                    <Lock className="w-3.5 h-3.5" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  {reportPaymentStatus === 'pending'
+                    ? 'Menunggu Verifikasi Admin (Excel)'
+                    : reportPaymentStatus !== 'approved'
+                    ? `Bayar QRIS Rp 10.000 & Unduh Excel (${timeline.label})`
+                    : `Unduh Excel (${timeline.label})`}
                 </button>
               </div>
             </div>
@@ -820,11 +925,21 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => downloadCsvReport(timelineTransactions, currentUser, health, null, null, timeline)}
+                    onClick={() => handleRequestExcelDownload(timelineTransactions, timeline)}
                     className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-slate-200 dark:border-slate-700"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    Unduh Excel (.XLSX)
+                    {reportPaymentStatus === 'pending' ? (
+                      <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    ) : reportPaymentStatus !== 'approved' ? (
+                      <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {reportPaymentStatus === 'pending'
+                      ? 'Menunggu Verifikasi Admin'
+                      : reportPaymentStatus !== 'approved'
+                      ? 'Bayar QRIS & Unduh Excel'
+                      : 'Unduh Excel (.XLSX)'}
                   </button>
 
                   <button
@@ -1091,11 +1206,27 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => downloadCsvReport(timelineTransactions, currentUser, health, null, null, timeline)}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                    onClick={() => handleRequestExcelDownload(timelineTransactions, timeline)}
+                    className={`px-3.5 py-2 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs ${
+                      reportPaymentStatus === 'pending'
+                        ? 'bg-amber-600 hover:bg-amber-700'
+                        : reportPaymentStatus !== 'approved'
+                        ? 'bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 border border-slate-700'
+                        : 'bg-emerald-600 hover:bg-emerald-700'
+                    }`}
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    Unduh Excel (.XLSX)
+                    {reportPaymentStatus === 'pending' ? (
+                      <Clock className="w-3.5 h-3.5" />
+                    ) : reportPaymentStatus !== 'approved' ? (
+                      <QrCode className="w-3.5 h-3.5" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {reportPaymentStatus === 'pending'
+                      ? 'Menunggu Verifikasi Admin'
+                      : reportPaymentStatus !== 'approved'
+                      ? 'Bayar QRIS Rp 10.000 & Unduh Excel'
+                      : 'Unduh Excel (.XLSX)'}
                   </button>
 
                   <button
@@ -1106,6 +1237,101 @@ export default function App() {
                     <Printer className="w-3.5 h-3.5" />
                     Buka Laporan Resmi (PDF/Cetak)
                   </button>
+                </div>
+              </div>
+
+              {/* QRIS Payment & Verification Status Banner for Excel Report Download */}
+              <div
+                className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  reportPaymentStatus === 'approved'
+                    ? 'bg-emerald-50/80 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800'
+                    : reportPaymentStatus === 'pending'
+                    ? 'bg-amber-50/80 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800'
+                    : reportPaymentStatus === 'rejected'
+                    ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800'
+                    : 'bg-blue-50/70 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800'
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 text-white ${
+                      reportPaymentStatus === 'approved'
+                        ? 'bg-emerald-600'
+                        : reportPaymentStatus === 'pending'
+                        ? 'bg-amber-600'
+                        : reportPaymentStatus === 'rejected'
+                        ? 'bg-rose-600'
+                        : 'bg-blue-600'
+                    }`}
+                  >
+                    {reportPaymentStatus === 'approved' ? (
+                      <CheckCircle2 className="w-4 h-4" />
+                    ) : reportPaymentStatus === 'pending' ? (
+                      <Clock className="w-4 h-4" />
+                    ) : reportPaymentStatus === 'rejected' ? (
+                      <AlertCircle className="w-4 h-4" />
+                    ) : (
+                      <QrCode className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="text-xs space-y-0.5">
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {reportPaymentStatus === 'approved'
+                        ? 'Akses Unduh Laporan Keuangan Excel (.XLSX) Aktif'
+                        : reportPaymentStatus === 'pending'
+                        ? 'Pembayaran QRIS Rp 10.000 Sedang Menunggu Verifikasi Admin'
+                        : reportPaymentStatus === 'rejected'
+                        ? 'Konfirmasi Pembayaran QRIS Sebelumnya Ditolak Admin'
+                        : 'Unduh Laporan Keuangan Excel (.XLSX) — Biaya Akses QRIS Rp 10.000'}
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {reportPaymentStatus === 'approved'
+                        ? 'Pembayaran QRIS Anda telah diverifikasi Admin. Silakan langsung unduh file Excel (.XLSX) sesuai timeline yang Anda pilih.'
+                        : reportPaymentStatus === 'pending'
+                        ? 'Notifikasi sudah bayar Anda sudah tampil di Dashboard Admin. Akses unduh Excel otomatis terbuka segera setelah Admin memverifikasi.'
+                        : reportPaymentStatus === 'rejected'
+                        ? `${latestReportPayment?.adminNote ? `Catatan Admin: ${latestReportPayment.adminNote}. ` : ''}Silakan scan QRIS Rp 10.000 dan kirim konfirmasi ulang.`
+                        : 'Scan kode QRIS Rp 10.000 lalu klik Konfirmasi Sudah Bayar. Akses download file Excel akan terbuka setelah diverifikasi Admin.'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="shrink-0">
+                  {reportPaymentStatus === 'approved' ? (
+                    <button
+                      type="button"
+                      onClick={() => handleRequestExcelDownload(timelineTransactions, timeline)}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Unduh Excel Sekarang</span>
+                    </button>
+                  ) : reportPaymentStatus === 'pending' ? (
+                    <button
+                      type="button"
+                      onClick={() => setIsPaymentModalOpen(true)}
+                      className="px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>Cek Status Verifikasi</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingDownloadTarget({ txs: timelineTransactions, timeline });
+                        setIsPaymentModalOpen(true);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>
+                        {reportPaymentStatus === 'rejected'
+                          ? 'Bayar QRIS & Konfirmasi Ulang'
+                          : 'Bayar QRIS Rp 10.000 & Konfirmasi'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1469,6 +1695,32 @@ export default function App() {
         health={health}
         timeline={timeline}
         onChangeTimeline={handleChangeTimeline}
+        reportPaymentStatus={reportPaymentStatus}
+        onRequestExcelDownload={() =>
+          handleRequestExcelDownload(timelineTransactions, timeline)
+        }
+      />
+
+      <ReportPaymentModal
+        isOpen={isPaymentModalOpen}
+        onClose={() => {
+          setIsPaymentModalOpen(false);
+          setPendingDownloadTarget(null);
+        }}
+        user={currentUser}
+        paymentStatus={reportPaymentStatus}
+        latestPayment={latestReportPayment}
+        timelineLabel={(pendingDownloadTarget?.timeline || timeline).label}
+        onStatusUpdated={(nextStatus, nextPayment) => {
+          setReportPaymentStatus(nextStatus);
+          setLatestReportPayment(nextPayment);
+          fetchData(currentUser.id);
+        }}
+        onProceedDownload={() => {
+          const target = pendingDownloadTarget || { txs: timelineTransactions, timeline };
+          downloadCsvReport(target.txs, currentUser, health, null, null, target.timeline);
+          setPendingDownloadTarget(null);
+        }}
       />
 
       <ReceiptPrintModal

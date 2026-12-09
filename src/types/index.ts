@@ -286,3 +286,23 @@ export interface AdminUserFinancialSummary {
   transactions: Transaction[];
   health: HealthMetric;
 }
+
+export type ReportPaymentStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ReportPaymentRequest {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  businessName: string;
+  amount: number;
+  paymentMethod: 'QRIS';
+  payerName?: string;
+  paymentNote?: string;
+  status: ReportPaymentStatus;
+  adminNote?: string;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}

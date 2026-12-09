@@ -14,6 +14,8 @@ interface FundingReadyReportModalProps {
   health: HealthMetric | null;
   timeline?: TimelineFilter | null;
   onChangeTimeline?: (timeline: TimelineFilter) => void;
+  reportPaymentStatus?: 'unpaid' | 'pending' | 'approved' | 'rejected';
+  onRequestExcelDownload?: () => void;
 }
 
 export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = ({
@@ -24,6 +26,8 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
   health,
   timeline,
   onChangeTimeline,
+  reportPaymentStatus,
+  onRequestExcelDownload,
 }) => {
   const printRef = useRef<HTMLDivElement>(null);
   const [activeReportTab, setActiveReportTab] = useState<'all' | 'pnl' | 'balance_sheet' | 'daily_ledger' | 'general_ledger'>('all');
@@ -143,8 +147,15 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
   };
 
   const handleDownloadCsv = () => {
+    if (onRequestExcelDownload) {
+      onRequestExcelDownload();
+      return;
+    }
     downloadCsvReport(transactions, user, health, null, null, timeline);
   };
+
+  const needsPaymentGate =
+    user.role !== 'admin' && reportPaymentStatus && reportPaymentStatus !== 'approved';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto">
@@ -166,7 +177,13 @@ export const FundingReadyReportModal: React.FC<FundingReadyReportModalProps> = (
               title="Unduh Tabel Excel (.XLSX) Lengkap dengan Warna & Format Rapi"
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
-              <span>Unduh Excel (.XLSX)</span>
+              <span>
+                {reportPaymentStatus === 'pending'
+                  ? 'Menunggu Verifikasi Admin (Excel)'
+                  : needsPaymentGate
+                  ? 'Bayar QRIS Rp 10.000 & Unduh Excel'
+                  : 'Unduh Excel (.XLSX)'}
+              </span>
             </button>
 
             <button

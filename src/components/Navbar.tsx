@@ -187,30 +187,34 @@ export const Navbar: React.FC<NavbarProps> = ({
                 >
                   <Smartphone className="w-4 h-4" />
                 </button>
+              </>
+            )}
 
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setNotifDropdownOpen(!notifDropdownOpen)}
-                    className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 relative transition-colors cursor-pointer"
-                    title="Pusat Notifikasi"
-                  >
-                    <Bell className="w-4 h-4" />
-                    {unreadCount > 0 && (
-                      <span className="absolute -top-1 -right-1 px-1.5 rounded-full text-[10px] font-bold bg-rose-600 text-white shadow-xs">
-                        {unreadCount}
-                      </span>
-                    )}
-                  </button>
+            {user && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setNotifDropdownOpen(!notifDropdownOpen)}
+                  className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 relative transition-colors cursor-pointer"
+                  title="Pusat Notifikasi"
+                >
+                  <Bell className="w-4 h-4" />
+                  {unreadCount > 0 && (
+                    <span className="absolute -top-1 -right-1 px-1.5 rounded-full text-[10px] font-bold bg-rose-600 text-white shadow-xs">
+                      {unreadCount}
+                    </span>
+                  )}
+                </button>
 
-                  {notifDropdownOpen && (
-                    <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 p-3 z-50">
-                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100 dark:border-slate-800">
-                        <div className="font-bold text-xs text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                          <Bell className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                          Pusat Notifikasi FinSight
-                        </div>
-                        <div className="flex items-center gap-2">
+                {notifDropdownOpen && (
+                  <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 p-3 z-50">
+                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100 dark:border-slate-800">
+                      <div className="font-bold text-xs text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                        <Bell className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        {isAdmin ? 'Notifikasi Admin FinSight' : 'Pusat Notifikasi FinSight'}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {!isAdmin && (
                           <button
                             type="button"
                             onClick={handleSendDailySummary}
@@ -218,57 +222,57 @@ export const Navbar: React.FC<NavbarProps> = ({
                           >
                             Ringkasan Harian
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onMarkNotificationRead();
-                              setNotifDropdownOpen(false);
-                            }}
-                            className="text-[10px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                          >
-                            Tandai Dibaca
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                        {notifications.length === 0 ? (
-                          <div className="py-6 text-center text-xs text-slate-400">
-                            Belum ada notifikasi baru.
-                          </div>
-                        ) : (
-                          notifications.map((n) => (
-                            <div
-                              key={n.id}
-                              onClick={() => onMarkNotificationRead(n.id)}
-                              className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
-                                !n.isRead
-                                  ? 'bg-blue-50/50 dark:bg-blue-950/40 border-blue-100 dark:border-blue-900 hover:bg-blue-50 dark:hover:bg-blue-950/60'
-                                  : 'bg-slate-50/50 dark:bg-slate-800/60 border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
-                                  {n.title}
-                                </span>
-                                <span className="text-[10px] text-slate-400 shrink-0 font-mono">
-                                  {new Date(n.createdAt).toLocaleTimeString('id-ID', {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
-                                {n.message}
-                              </p>
-                            </div>
-                          ))
                         )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onMarkNotificationRead();
+                            setNotifDropdownOpen(false);
+                          }}
+                          className="text-[10px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          Tandai Dibaca
+                        </button>
                       </div>
                     </div>
-                  )}
-                </div>
-              </>
+
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                      {notifications.length === 0 ? (
+                        <div className="py-6 text-center text-xs text-slate-400">
+                          Belum ada notifikasi baru.
+                        </div>
+                      ) : (
+                        notifications.map((n) => (
+                          <div
+                            key={n.id}
+                            onClick={() => onMarkNotificationRead(n.id)}
+                            className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                              !n.isRead
+                                ? 'bg-blue-50/50 dark:bg-blue-950/40 border-blue-100 dark:border-blue-900 hover:bg-blue-50 dark:hover:bg-blue-950/60'
+                                : 'bg-slate-50/50 dark:bg-slate-800/60 border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                                {n.title}
+                              </span>
+                              <span className="text-[10px] text-slate-400 shrink-0 font-mono">
+                                {new Date(n.createdAt).toLocaleTimeString('id-ID', {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
+                              {n.message}
+                            </p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
 
             {/* Quick Light / Dark Mode Switch */}

@@ -1969,13 +1969,17 @@ app.post(
 app.get(
   '/api/admin/overview',
   requireAdminAuth,
-  asyncHandler(async (_req, res) => {
-    const [allUsers, allTransactions, allProducts, supportChats] = await Promise.all([
-      db.getAllUsers(),
-      db.getAllTransactions(),
-      db.getAllProducts(),
-      db.getAllSupportChats(),
-    ]);
+  asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const [allUsers, allTransactions, allProducts, supportChats, reportPayments, adminNotifications] =
+      await Promise.all([
+        db.getAllUsers(),
+        db.getAllTransactions(),
+        db.getAllProducts(),
+        db.getAllSupportChats(),
+        db.getAllReportPayments(),
+        db.getNotificationsByUser(authUser.sub),
+      ]);
 
     const safeUsers = allUsers.map((u) => ({
       id: u.id,
@@ -2034,6 +2038,8 @@ app.get(
       users: safeUsers,
       userSummaries,
       supportChats,
+      reportPayments,
+      adminNotifications,
     });
   })
 );
@@ -2922,6 +2928,270 @@ app.get(
         city: user.city,
         phone: user.phone,
       },
+    });
+  })
+);
+
+// 14c. REPORT PAYMENTS: QRIS Rp 10.000 Verification Gate for Excel Financial Report Download
+const REPORT_EXCEL_PRICE = 10000;
+
+async function resolveUserReportAccess(userId: string, role?: string) {
+  if (role === 'admin') {
+    return {
+      hasAccess: true,
+      status: 'approved' as const,
+      amount: REPORT_EXCEL_PRICE,
+      payment: null,
+    };
+  }
+  const payments = await db.getReportPaymentsByUser(userId);
+  const approved = payments.find((p) => p.status === 'approved');
+  if (approved) {
+    return {
+      hasAccess: true,
+      status: 'approved' as const,
+      amount: REPORT_EXCEL_PRICE,
+      payment: approved,
+    };
+  }
+  const latest = payments[0] || null;
+  if (latest) {
+    return {
+      hasAccess: false,
+      status: latest.status,
+      amount: REPORT_EXCEL_PRICE,
+      payment: latest,
+    };
+  }
+  return {
+    hasAccess: false,
+    status: 'unpaid' as const,
+    amount: REPORT_EXCEL_PRICE,
+    payment: null,
+  };
+}
+
+app.get(
+  '/api/report-payments/status',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const userId = resolveAuthorizedUserId(req, req.query.userId as string | undefined);
+    if (!userId) {
+      return res.status(403).json({ error: 'Akses status pembayaran akun lain ditolak.' });
+    }
+    const access = await resolveUserReportAccess(
+      userId,
+      userId === authUser.sub ? authUser.role : undefined
+    );
+    return res.json({
+      success: true,
+      ...access,
+    });
+  })
+);
+
+app.post(
+  '/api/report-payments/confirm',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const userId = resolveAuthorizedUserId(req, req.body?.userId);
+    if (!userId) {
+      return res.status(403).json({ error: 'Anda tidak berwenang mengirim konfirmasi akun lain.' });
+    }
+
+    const user = await db.findUserById(userId);
+    if (!user) {
+      return res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
+    }
+
+    const currentAccess = await resolveUserReportAccess(userId, user.role);
+    if (currentAccess.hasAccess) {
+      return res.json({
+        success: true,
+        alreadyApproved: true,
+        status: 'approved',
+        payment: currentAccess.payment,
+        message: 'Pembayaran Anda sudah diverifikasi Admin. Akses unduh Excel (.XLSX) sudah aktif.',
+      });
+    }
+
+    if (currentAccess.status === 'pending' && currentAccess.payment) {
+      return res.json({
+        success: true,
+        alreadyPending: true,
+        status: 'pending',
+        payment: currentAccess.payment,
+        message: 'Konfirmasi pembayaran Anda sedang menunggu verifikasi Admin FinSight.',
+      });
+    }
+
+    const rawPayerName = String(req.body?.payerName || user.fullName || '').trim().slice(0, 80);
+    const rawNote = String(req.body?.paymentNote || '').trim().slice(0, 200);
+    const now = new Date().toISOString();
+
+    const paymentRecord = await db.createReportPayment({
+      id: 'qrispay_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex'),
+      userId: user.id,
+      userName: user.fullName,
+      userEmail: user.email,
+      businessName: user.businessName || 'Usaha Mandiri',
+      amount: REPORT_EXCEL_PRICE,
+      paymentMethod: 'QRIS',
+      payerName: rawPayerName || user.fullName,
+      paymentNote: rawNote || undefined,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // Notify all Admin accounts so the alert shows in Dashboard Admin & Navbar Bell
+    try {
+      const allUsers = await db.getAllUsers();
+      const adminTargets = allUsers.filter((u) => u.role === 'admin');
+      const targetIds = adminTargets.length > 0 ? adminTargets.map((a) => a.id) : ['user_admin'];
+      await Promise.all(
+        targetIds.map((adminId) =>
+          db
+            .createNotification({
+              id: `notif_qris_adm_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              userId: adminId,
+              title: 'Konfirmasi Pembayaran QRIS Rp 10.000',
+              message: `${user.fullName} (${user.businessName || user.email}) mengonfirmasi sudah bayar Rp 10.000 via QRIS untuk akses unduh Laporan Keuangan Excel. Silakan verifikasi sekarang.`,
+              type: 'report',
+              amount: REPORT_EXCEL_PRICE,
+              isRead: false,
+              createdAt: now,
+            })
+            .catch(() => null)
+        )
+      );
+    } catch {
+      // Non-blocking notification failure
+    }
+
+    // Notify customer
+    try {
+      await db.createNotification({
+        id: `notif_qris_cust_${Date.now()}`,
+        userId: user.id,
+        title: 'Konfirmasi Bayar QRIS Terkirim',
+        message:
+          'Konfirmasi pembayaran QRIS Rp 10.000 Anda telah dikirim ke Admin. Mohon tunggu verifikasi Admin untuk mengunduh Laporan Keuangan Excel (.XLSX).',
+        type: 'report',
+        amount: REPORT_EXCEL_PRICE,
+        isRead: false,
+        createdAt: now,
+      });
+    } catch {
+      // Non-blocking
+    }
+
+    return res.json({
+      success: true,
+      status: 'pending',
+      payment: paymentRecord,
+      message:
+        'Konfirmasi pembayaran berhasil dikirim! Mohon tunggu Admin memverifikasi pembayaran Anda.',
+    });
+  })
+);
+
+app.post(
+  '/api/report-payments/authorize-download',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const access = await resolveUserReportAccess(authUser.sub, authUser.role);
+    if (!access.hasAccess) {
+      return res.status(403).json({
+        authorized: false,
+        status: access.status,
+        amount: REPORT_EXCEL_PRICE,
+        payment: access.payment,
+        error:
+          access.status === 'pending'
+            ? 'Pembayaran QRIS Rp 10.000 Anda masih menunggu verifikasi Admin.'
+            : 'Untuk mengakses dan mengunduh Laporan Keuangan Excel (.XLSX), silakan bayar Rp 10.000 via QRIS dan tunggu verifikasi Admin.',
+      });
+    }
+    return res.json({
+      authorized: true,
+      status: 'approved',
+      payment: access.payment,
+    });
+  })
+);
+
+app.get(
+  '/api/admin/report-payments',
+  requireAdminAuth,
+  asyncHandler(async (_req, res) => {
+    const payments = await db.getAllReportPayments();
+    return res.json({ success: true, payments });
+  })
+);
+
+app.post(
+  '/api/admin/report-payments/:id/verify',
+  requireAdminAuth,
+  asyncHandler(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const { id } = req.params;
+    const { decision, adminNote } = req.body || {};
+
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return res
+        .status(400)
+        .json({ error: 'Keputusan verifikasi tidak valid (gunakan approved atau rejected).' });
+    }
+
+    const existing = await db.getReportPaymentById(id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Data konfirmasi pembayaran tidak ditemukan.' });
+    }
+
+    const adminUser = await db.findUserById(authUser.sub);
+    const cleanNote = String(adminNote || '').trim().slice(0, 250);
+    const now = new Date().toISOString();
+
+    const updated = await db.updateReportPaymentStatus(id, {
+      status: decision,
+      adminNote: cleanNote || undefined,
+      verifiedBy: adminUser?.fullName || 'Admin FinSight',
+      verifiedAt: now,
+      updatedAt: now,
+    });
+
+    // Notify customer of verification result
+    try {
+      await db.createNotification({
+        id: `notif_qris_verify_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        userId: existing.userId,
+        title:
+          decision === 'approved'
+            ? 'Pembayaran QRIS Diverifikasi! Akses Excel Aktif'
+            : 'Konfirmasi Pembayaran QRIS Ditolak',
+        message:
+          decision === 'approved'
+            ? `Admin telah memverifikasi pembayaran QRIS Rp 10.000 untuk ${existing.businessName}. Anda kini dapat langsung mengakses dan mengunduh Laporan Keuangan Excel (.XLSX).`
+            : `Konfirmasi pembayaran QRIS Anda belum dapat diverifikasi.${cleanNote ? ` Catatan Admin: ${cleanNote}` : ' Silakan periksa pembayaran Anda dan konfirmasi ulang.'}`,
+        type: decision === 'approved' ? 'report' : 'system',
+        amount: existing.amount,
+        isRead: false,
+        createdAt: now,
+      });
+    } catch {
+      // Non-blocking
+    }
+
+    return res.json({
+      success: true,
+      payment: updated,
+      message:
+        decision === 'approved'
+          ? `Pembayaran ${existing.userName} (${existing.businessName}) berhasil diverifikasi. Akses Excel kini terbuka!`
+          : `Konfirmasi pembayaran ${existing.userName} ditandai ditolak.`,
     });
   })
 );

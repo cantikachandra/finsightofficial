@@ -2,6 +2,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   NotificationItem,
   ProductItem,
+  ReportPaymentRequest,
+  ReportPaymentStatus,
   SupportChatMessage,
   SupportChatThread,
   Transaction,
@@ -102,6 +104,15 @@ function isMissingThemeColumnError(error: any): boolean {
   return (
     (error?.code === 'PGRST204' || msg.includes('schema cache') || msg.includes('column')) &&
     msg.includes('theme_preference')
+  );
+}
+
+function isMissingReportPaymentsTableError(error: any): boolean {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    (code === 'PGRST205' || code === '42P01' || msg.includes('schema cache') || msg.includes('does not exist')) &&
+    msg.includes('report_payments')
   );
 }
 
@@ -325,6 +336,46 @@ function mapTokenRow(row: any): DbTokenRecord {
     sentAt: row.sent_at,
     expiresAt: row.expires_at,
     isUsed: Boolean(row.is_used),
+  };
+}
+
+function mapReportPaymentRow(row: any): ReportPaymentRequest {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    userName: row.user_name,
+    userEmail: row.user_email,
+    businessName: row.business_name || 'Usaha Mandiri',
+    amount: Number(row.amount || 10000),
+    paymentMethod: 'QRIS',
+    payerName: row.payer_name ?? undefined,
+    paymentNote: row.payment_note ?? undefined,
+    status: (row.status as ReportPaymentStatus) || 'pending',
+    adminNote: row.admin_note ?? undefined,
+    verifiedBy: row.verified_by ?? undefined,
+    verifiedAt: row.verified_at ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toReportPaymentRow(rec: ReportPaymentRequest) {
+  return {
+    id: rec.id,
+    user_id: rec.userId,
+    user_name: rec.userName,
+    user_email: rec.userEmail,
+    business_name: rec.businessName,
+    amount: Number(rec.amount || 10000),
+    payment_method: rec.paymentMethod || 'QRIS',
+    payer_name: rec.payerName ?? null,
+    payment_note: rec.paymentNote ?? null,
+    status: rec.status,
+    admin_note: rec.adminNote ?? null,
+    verified_by: rec.verifiedBy ?? null,
+    verified_at: rec.verifiedAt ?? null,
+    created_at: rec.createdAt,
+    updated_at: rec.updatedAt,
   };
 }
 
@@ -1220,7 +1271,7 @@ export async function decrementProductStock(
 export async function getNotificationsByUser(userId: string): Promise<NotificationItem[]> {
   if (!isSupabaseConfigured()) {
     return getMemoryDb()
-      .notifications.filter((n) => n.userId === userId)
+      .notifications.filter((n) => n.userId === userId && (n.type as string) !== 'report_payment_state')
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
   await ensureSupabaseSeeded();
@@ -1229,6 +1280,7 @@ export async function getNotificationsByUser(userId: string): Promise<Notificati
     .from('notifications')
     .select('*')
     .eq('user_id', userId)
+    .neq('type', 'report_payment_state')
     .order('created_at', { ascending: false });
   if (error) throwIfDbError(error, 'getNotificationsByUser');
   return (data || []).map(mapNotificationRow);
@@ -1368,6 +1420,205 @@ export async function upsertSupportChat(
 }
 
 // -----------------------------------------------------------------------------
+// Report Payments (QRIS Rp 10.000 Verification for Excel Download)
+// -----------------------------------------------------------------------------
+
+const FALLBACK_PAYMENT_NOTIF_TYPE = 'report_payment_state';
+
+function parseFallbackPaymentNotification(row: any): ReportPaymentRequest | null {
+  try {
+    const parsed = JSON.parse(String(row?.message || ''));
+    if (parsed && typeof parsed === 'object' && parsed.id && parsed.userId) {
+      return parsed as ReportPaymentRequest;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function getFallbackPaymentsFromNotifications(): Promise<ReportPaymentRequest[]> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('notifications')
+    .select('*')
+    .eq('type', FALLBACK_PAYMENT_NOTIF_TYPE)
+    .order('created_at', { ascending: false });
+  if (error) throwIfDbError(error, 'getFallbackPaymentsFromNotifications');
+  const parsed: ReportPaymentRequest[] = [];
+  for (const row of data || []) {
+    const item = parseFallbackPaymentNotification(row);
+    if (item) parsed.push(item);
+  }
+  return parsed.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export async function getAllReportPayments(): Promise<ReportPaymentRequest[]> {
+  if (!isSupabaseConfigured()) {
+    return [...getMemoryDb().reportPayments].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }
+  await ensureSupabaseSeeded();
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('report_payments')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error) {
+    if (isMissingReportPaymentsTableError(error)) {
+      return getFallbackPaymentsFromNotifications();
+    }
+    throwIfDbError(error, 'getAllReportPayments');
+  }
+  return (data || []).map(mapReportPaymentRow);
+}
+
+export async function getReportPaymentsByUser(userId: string): Promise<ReportPaymentRequest[]> {
+  if (!isSupabaseConfigured()) {
+    return getMemoryDb()
+      .reportPayments.filter((p) => p.userId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  await ensureSupabaseSeeded();
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('report_payments')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false });
+  if (error) {
+    if (isMissingReportPaymentsTableError(error)) {
+      const all = await getFallbackPaymentsFromNotifications();
+      return all.filter((p) => p.userId === userId);
+    }
+    throwIfDbError(error, 'getReportPaymentsByUser');
+  }
+  return (data || []).map(mapReportPaymentRow);
+}
+
+export async function getReportPaymentById(id: string): Promise<ReportPaymentRequest | null> {
+  if (!isSupabaseConfigured()) {
+    return getMemoryDb().reportPayments.find((p) => p.id === id) || null;
+  }
+  await ensureSupabaseSeeded();
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('report_payments')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+  if (error) {
+    if (isMissingReportPaymentsTableError(error)) {
+      const all = await getFallbackPaymentsFromNotifications();
+      return all.find((p) => p.id === id) || null;
+    }
+    throwIfDbError(error, 'getReportPaymentById');
+  }
+  return data ? mapReportPaymentRow(data) : null;
+}
+
+export async function createReportPayment(
+  record: ReportPaymentRequest
+): Promise<ReportPaymentRequest> {
+  if (!isSupabaseConfigured()) {
+    getMemoryDb().reportPayments.unshift(record);
+    return record;
+  }
+  await ensureSupabaseSeeded();
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('report_payments')
+    .insert(toReportPaymentRow(record))
+    .select('*')
+    .single();
+  if (error) {
+    if (isMissingReportPaymentsTableError(error)) {
+      const { error: fbErr } = await supabase.from('notifications').insert({
+        id: record.id,
+        user_id: record.userId,
+        title: `QRIS Payment ${record.status}`,
+        message: JSON.stringify(record),
+        type: FALLBACK_PAYMENT_NOTIF_TYPE,
+        amount: record.amount,
+        is_read: true,
+        created_at: record.createdAt,
+      });
+      if (fbErr) throwIfDbError(fbErr, 'createReportPayment:fallback');
+      return record;
+    }
+    throwIfDbError(error, 'createReportPayment');
+  }
+  return mapReportPaymentRow(data);
+}
+
+export async function updateReportPaymentStatus(
+  id: string,
+  patch: {
+    status: ReportPaymentStatus;
+    adminNote?: string;
+    verifiedBy?: string;
+    verifiedAt?: string;
+    updatedAt: string;
+  }
+): Promise<ReportPaymentRequest | null> {
+  if (!isSupabaseConfigured()) {
+    const rec = getMemoryDb().reportPayments.find((p) => p.id === id);
+    if (!rec) return null;
+    rec.status = patch.status;
+    if (patch.adminNote !== undefined) rec.adminNote = patch.adminNote;
+    if (patch.verifiedBy !== undefined) rec.verifiedBy = patch.verifiedBy;
+    if (patch.verifiedAt !== undefined) rec.verifiedAt = patch.verifiedAt;
+    rec.updatedAt = patch.updatedAt;
+    return rec;
+  }
+  await ensureSupabaseSeeded();
+  const supabase = getSupabaseClient();
+  const updatePayload: Record<string, any> = {
+    status: patch.status,
+    updated_at: patch.updatedAt,
+  };
+  if (patch.adminNote !== undefined) updatePayload.admin_note = patch.adminNote;
+  if (patch.verifiedBy !== undefined) updatePayload.verified_by = patch.verifiedBy;
+  if (patch.verifiedAt !== undefined) updatePayload.verified_at = patch.verifiedAt;
+
+  const { data, error } = await supabase
+    .from('report_payments')
+    .update(updatePayload)
+    .eq('id', id)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    if (isMissingReportPaymentsTableError(error)) {
+      const existing = await getReportPaymentById(id);
+      if (!existing) return null;
+      const updated: ReportPaymentRequest = {
+        ...existing,
+        status: patch.status,
+        adminNote: patch.adminNote !== undefined ? patch.adminNote : existing.adminNote,
+        verifiedBy: patch.verifiedBy !== undefined ? patch.verifiedBy : existing.verifiedBy,
+        verifiedAt: patch.verifiedAt !== undefined ? patch.verifiedAt : existing.verifiedAt,
+        updatedAt: patch.updatedAt,
+      };
+      const { error: fbErr } = await supabase
+        .from('notifications')
+        .update({
+          title: `QRIS Payment ${updated.status}`,
+          message: JSON.stringify(updated),
+        })
+        .eq('id', id)
+        .eq('type', FALLBACK_PAYMENT_NOTIF_TYPE);
+      if (fbErr) throwIfDbError(fbErr, 'updateReportPaymentStatus:fallback');
+      return updated;
+    }
+    throwIfDbError(error, 'updateReportPaymentStatus');
+  }
+
+  return data ? mapReportPaymentRow(data) : null;
+}
+
+// -----------------------------------------------------------------------------
 // Full Reset to Seed Data
 // -----------------------------------------------------------------------------
 
@@ -1382,6 +1633,7 @@ export async function resetDatabaseToSeed(): Promise<void> {
   const supabase = getSupabaseClient();
 
   for (const table of [
+    'report_payments',
     'support_chats',
     'notifications',
     'products',
@@ -1392,7 +1644,12 @@ export async function resetDatabaseToSeed(): Promise<void> {
     'users',
   ]) {
     const { error } = await supabase.from(table).delete().neq('id', '');
-    if (error) throwIfDbError(error, `resetDatabaseToSeed:clear_${table}`);
+    if (error) {
+      if (table === 'report_payments' && isMissingReportPaymentsTableError(error)) {
+        continue;
+      }
+      throwIfDbError(error, `resetDatabaseToSeed:clear_${table}`);
+    }
   }
 
   let { error: usersErr } = await supabase
