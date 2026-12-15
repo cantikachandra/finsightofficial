@@ -389,7 +389,7 @@ async function ensureSupabaseSeeded(): Promise<void> {
       const supabase = getSupabaseClient();
       const { data: existingUsers, error } = await supabase
         .from('users')
-        .select('id, email');
+        .select('id, email, role, city');
 
       if (error) {
         throwIfDbError(error, 'ensureSupabaseSeeded:check');
@@ -418,6 +418,22 @@ async function ensureSupabaseSeeded(): Promise<void> {
           existingUserIds.delete(String(row.id));
           existingEmails.delete(String(row.email || '').toLowerCase().trim());
         }
+      }
+
+      // Sync existing seeded owner accounts so their city is updated to Malang
+      const seedOwnerIds = new Set(
+        seed.users.filter((u) => u.role === 'owner').map((u) => u.id)
+      );
+      const ownerIdsToMalang = existingRows
+        .filter(
+          (r: any) =>
+            seedOwnerIds.has(String(r.id)) &&
+            String(r.role || '') === 'owner' &&
+            String(r.city || '') !== 'Malang'
+        )
+        .map((r: any) => String(r.id));
+      if (ownerIdsToMalang.length > 0) {
+        await supabase.from('users').update({ city: 'Malang' }).in('id', ownerIdsToMalang);
       }
 
       // Insert only seed users that do not conflict with existing ids or emails
