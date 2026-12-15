@@ -436,6 +436,32 @@ async function ensureSupabaseSeeded(): Promise<void> {
         await supabase.from('users').update({ city: 'Malang' }).in('id', ownerIdsToMalang);
       }
 
+      // Migrate legacy @finsight.id demo owner emails in existing Supabase DBs to @gmail.com
+      const demoEmailUpgrades: Array<{ id: string; legacyEmail: string; nextEmail: string }> = [
+        {
+          id: 'user_anonymous',
+          legacyEmail: 'anonymous@finsight.id',
+          nextEmail: 'anonymous.umkm@gmail.com',
+        },
+        {
+          id: 'user_demo_02',
+          legacyEmail: 'sari.roti@finsight.id',
+          nextEmail: 'sari.lestari89@gmail.com',
+        },
+      ];
+      for (const item of demoEmailUpgrades) {
+        const matchRow = existingRows.find(
+          (r: any) =>
+            String(r.id) === item.id &&
+            String(r.email || '').toLowerCase().trim() === item.legacyEmail
+        );
+        if (matchRow && !existingEmails.has(item.nextEmail)) {
+          await supabase.from('users').update({ email: item.nextEmail }).eq('id', item.id);
+          existingEmails.delete(item.legacyEmail);
+          existingEmails.add(item.nextEmail);
+        }
+      }
+
       // Insert only seed users that do not conflict with existing ids or emails
       const missingUsers = seed.users.filter(
         (u) =>
@@ -687,7 +713,7 @@ export async function findUserByEmail(email: string): Promise<DbUser | null> {
 export async function findUserByEmailOrPhone(input: string): Promise<DbUser | null> {
   const cleanInput = input.toLowerCase().trim();
   if (!cleanInput) return null;
-  const lookupEmail = cleanInput === 'anonymous' ? 'anonymous@finsight.id' : cleanInput;
+  const lookupEmail = cleanInput === 'anonymous' ? 'anonymous.umkm@gmail.com' : cleanInput;
 
   const byEmail = await findUserByEmail(lookupEmail);
   if (byEmail) return byEmail;
@@ -857,7 +883,8 @@ export async function ensureSeedAccountByEmail(email: string): Promise<DbUser | 
 
 export async function ensureDefaultAnonymousUser(): Promise<DbUser> {
   const existing =
-    (await findUserById('user_anonymous')) || (await findUserByEmail('anonymous@finsight.id'));
+    (await findUserById('user_anonymous')) ||
+    (await findUserByEmail('anonymous.umkm@gmail.com'));
   if (existing) return existing;
 
   const seedAnon = getInitialSeedData().users.find((u) => u.id === 'user_anonymous')!;
@@ -865,7 +892,8 @@ export async function ensureDefaultAnonymousUser(): Promise<DbUser> {
     return await createUser(seedAnon);
   } catch (err: any) {
     const recovered =
-      (await findUserById('user_anonymous')) || (await findUserByEmail('anonymous@finsight.id'));
+      (await findUserById('user_anonymous')) ||
+      (await findUserByEmail('anonymous.umkm@gmail.com'));
     if (recovered) return recovered;
     throw err;
   }

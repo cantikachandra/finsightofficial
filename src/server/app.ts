@@ -1010,9 +1010,9 @@ app.post(
     }
 
     const cleanInput = identifierStr.toLowerCase();
-    if (cleanInput === 'anonymous' || cleanInput === 'anonymous@finsight.id') {
+    if (cleanInput === 'anonymous' || cleanInput === 'anonymous.umkm@gmail.com') {
       await db.ensureDefaultAnonymousUser();
-    } else if (cleanInput === 'admin@finsight.id' || cleanInput === 'sari.roti@finsight.id') {
+    } else if (cleanInput === 'admin@finsight.id' || cleanInput === 'sari.lestari89@gmail.com') {
       await db.ensureSeedAccountByEmail(cleanInput);
     }
 

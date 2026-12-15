@@ -368,7 +368,7 @@ export function getInitialSeedData(): DbSchema {
     },
     {
       id: demoUserId,
-      email: 'anonymous@finsight.id',
+      email: 'anonymous.umkm@gmail.com',
       passwordHash: 'Anon@FinSight2026!',
       fullName: 'Anonymous',
       businessName: 'Usaha Mandiri (Anonymous)',
@@ -381,7 +381,7 @@ export function getInitialSeedData(): DbSchema {
     },
     {
       id: 'user_demo_02',
-      email: 'sari.roti@finsight.id',
+      email: 'sari.lestari89@gmail.com',
       passwordHash: 'SariRoti#2026!',
       fullName: 'Sari Lestari',
       businessName: 'Kedai Roti & Kopi Sari',
@@ -1874,7 +1874,7 @@ export function getInitialSeedData(): DbSchema {
       id: 'chat_sample_1',
       userId: 'user_demo_02',
       guestName: 'Sari Lestari',
-      guestEmail: 'sari.roti@finsight.id',
+      guestEmail: 'sari.lestari89@gmail.com',
       guestPhone: '081398765432',
       businessName: 'Kedai Roti & Kopi Sari',
       topic: 'Laporan & Buku Besar',
