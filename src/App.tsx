@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import {
   LayoutDashboard,
   Camera,
@@ -1754,6 +1755,7 @@ export default function App() {
       />
 
       <SupportChatbotWidget user={currentUser} />
+      <Analytics />
     </div>
   );
 }
