@@ -115,6 +115,28 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     }
   };
 
+  // 1b. Handle Quick Demo Login (Anonymous UMKM Account)
+  const handleAnonymousDemoLogin = async () => {
+    setError(null);
+    setSuccessMsg(null);
+    setLoading(true);
+    try {
+      const res = await apiFetch('/api/auth/anonymous', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await parseApiResponse(res);
+      if (!res.ok || !data.user) {
+        throw new Error(data.error || 'Gagal masuk ke akun demo Anonymous.');
+      }
+      onLoginSuccess(data.user, data.token);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // 2. Handle Sign Up (Unique Phone + Matching Password)
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -485,6 +507,24 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                       <ArrowRight className="w-4 h-4" />
                     </>
                   )}
+                </button>
+
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-slate-200 dark:border-slate-700" />
+                  <span className="shrink-0 mx-3 text-[11px] font-semibold text-slate-400">
+                    atau coba langsung
+                  </span>
+                  <div className="flex-grow border-t border-slate-200 dark:border-slate-700" />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleAnonymousDemoLogin}
+                  className="w-full py-3 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm border border-slate-200 dark:border-slate-700 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Store className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <span>Masuk Akun Demo (Anonymous)</span>
                 </button>
 
                 <div className="pt-2 text-center">

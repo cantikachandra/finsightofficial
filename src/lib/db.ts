@@ -12,6 +12,7 @@ import {
   getInitialSeedData,
   LEGACY_GMAIL_SEED_EMAILS,
   NEW_GMAIL_UMKM_USER_IDS,
+  NEW_MALANG_DEMO_USER_IDS,
   UNTIL_DATE_11_TX_IDS,
   type DbEmailVerification,
   type DbSchema,
@@ -436,12 +437,12 @@ async function ensureSupabaseSeeded(): Promise<void> {
         await supabase.from('users').update({ city: 'Malang' }).in('id', ownerIdsToMalang);
       }
 
-      // Migrate legacy @finsight.id demo owner emails in existing Supabase DBs to @gmail.com
+      // Restore user_anonymous email to anonymous@finsight.id and keep sari.lestari89@gmail.com
       const demoEmailUpgrades: Array<{ id: string; legacyEmail: string; nextEmail: string }> = [
         {
           id: 'user_anonymous',
-          legacyEmail: 'anonymous@finsight.id',
-          nextEmail: 'anonymous.umkm@gmail.com',
+          legacyEmail: 'anonymous.umkm@gmail.com',
+          nextEmail: 'anonymous@finsight.id',
         },
         {
           id: 'user_demo_02',
@@ -496,6 +497,7 @@ async function ensureSupabaseSeeded(): Promise<void> {
       }
 
       const gmailUserIdSet = new Set<string>(NEW_GMAIL_UMKM_USER_IDS);
+      const malangUserIdSet = new Set<string>(NEW_MALANG_DEMO_USER_IDS);
       const day11TxIdSet = new Set<string>(UNTIL_DATE_11_TX_IDS);
 
       if (isInitialEmpty) {
@@ -550,12 +552,26 @@ async function ensureSupabaseSeeded(): Promise<void> {
         return;
       }
 
-      // Database already had users: idempotently sync missing data for new @gmail.com UMKM accounts
-      // and newly added day-9..11 transactions for demo accounts (never overwriting existing data).
+      // Database already had users: idempotently sync missing data for new @gmail.com UMKM accounts,
+      // new Malang demo accounts, missing Anonymous demo account data, and newly added day-9..11 transactions.
+      let needsAnonDemoRestore = newlyAddedUserIds.has('user_anonymous');
+      if (!needsAnonDemoRestore && existingUserIds.has('user_anonymous')) {
+        const { count: anonTxCount, error: anonCntErr } = await supabase
+          .from('transactions')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', 'user_anonymous');
+        if (!anonCntErr && (anonTxCount ?? 0) === 0) {
+          needsAnonDemoRestore = true;
+        }
+      }
+
       const candidateProducts = seed.products.filter(
         (p) =>
           existingUserIds.has(p.userId) &&
-          (newlyAddedUserIds.has(p.userId) || gmailUserIdSet.has(p.userId))
+          (newlyAddedUserIds.has(p.userId) ||
+            gmailUserIdSet.has(p.userId) ||
+            malangUserIdSet.has(p.userId) ||
+            (needsAnonDemoRestore && p.userId === 'user_anonymous'))
       );
       if (candidateProducts.length > 0) {
         const { error: prodErr } = await supabase
@@ -572,7 +588,9 @@ async function ensureSupabaseSeeded(): Promise<void> {
           existingUserIds.has(t.userId) &&
           (newlyAddedUserIds.has(t.userId) ||
             gmailUserIdSet.has(t.userId) ||
-            day11TxIdSet.has(t.id))
+            malangUserIdSet.has(t.userId) ||
+            day11TxIdSet.has(t.id) ||
+            (needsAnonDemoRestore && t.userId === 'user_anonymous'))
       );
       if (candidateTxs.length > 0) {
         const { error: txErr } = await supabase
@@ -587,7 +605,10 @@ async function ensureSupabaseSeeded(): Promise<void> {
       const candidateNotifs = seed.notifications.filter(
         (n) =>
           existingUserIds.has(n.userId) &&
-          (newlyAddedUserIds.has(n.userId) || gmailUserIdSet.has(n.userId))
+          (newlyAddedUserIds.has(n.userId) ||
+            gmailUserIdSet.has(n.userId) ||
+            malangUserIdSet.has(n.userId) ||
+            (needsAnonDemoRestore && n.userId === 'user_anonymous'))
       );
       if (candidateNotifs.length > 0) {
         const { error: notifErr } = await supabase
@@ -713,7 +734,7 @@ export async function findUserByEmail(email: string): Promise<DbUser | null> {
 export async function findUserByEmailOrPhone(input: string): Promise<DbUser | null> {
   const cleanInput = input.toLowerCase().trim();
   if (!cleanInput) return null;
-  const lookupEmail = cleanInput === 'anonymous' ? 'anonymous.umkm@gmail.com' : cleanInput;
+  const lookupEmail = cleanInput === 'anonymous' ? 'anonymous@finsight.id' : cleanInput;
 
   const byEmail = await findUserByEmail(lookupEmail);
   if (byEmail) return byEmail;
@@ -872,31 +893,98 @@ export async function ensureSeedAccountByEmail(email: string): Promise<DbUser | 
   const existingById = await findUserById(seedMatch.id);
   if (existingById) return existingById;
 
+  let created: DbUser;
   try {
-    return await createUser(seedMatch);
+    created = await createUser(seedMatch);
   } catch (err: any) {
     const recovered = (await findUserByEmail(clean)) || (await findUserById(seedMatch.id));
-    if (recovered) return recovered;
-    throw err;
+    if (!recovered) throw err;
+    created = recovered;
+  }
+  await ensureSeedAssetsForUser(seedMatch.id, created.id);
+  return created;
+}
+
+async function ensureSeedAssetsForUser(seedUserId: string, targetUserId: string): Promise<void> {
+  const seed = getInitialSeedData();
+  const seedProducts = seed.products
+    .filter((p) => p.userId === seedUserId)
+    .map((p) => ({ ...p, userId: targetUserId }));
+  const seedTxs = seed.transactions
+    .filter((t) => t.userId === seedUserId)
+    .map((t) => ({ ...t, userId: targetUserId }));
+  const seedNotifs = seed.notifications
+    .filter((n) => n.userId === seedUserId)
+    .map((n) => ({ ...n, userId: targetUserId }));
+
+  if (!isSupabaseConfigured()) {
+    const mem = getMemoryDb();
+    const existingTxCount = mem.transactions.filter((t) => t.userId === targetUserId).length;
+    if (existingTxCount > 0) return;
+
+    const existingProdIds = new Set(mem.products.map((p) => p.id));
+    for (const p of seedProducts) {
+      if (!existingProdIds.has(p.id)) mem.products.push(p);
+    }
+    const existingTxIds = new Set(mem.transactions.map((t) => t.id));
+    for (const t of seedTxs) {
+      if (!existingTxIds.has(t.id)) mem.transactions.push(t);
+    }
+    const existingNotifIds = new Set(mem.notifications.map((n) => n.id));
+    for (const n of seedNotifs) {
+      if (!existingNotifIds.has(n.id)) mem.notifications.push(n);
+    }
+    return;
+  }
+
+  const supabase = getSupabaseClient();
+  const { count: txCount, error: cntErr } = await supabase
+    .from('transactions')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', targetUserId);
+  if (cntErr || (txCount ?? 0) > 0) return;
+
+  if (seedProducts.length > 0) {
+    await supabase
+      .from('products')
+      .upsert(seedProducts.map(toProductRow), { onConflict: 'id', ignoreDuplicates: true });
+  }
+  if (seedTxs.length > 0) {
+    await supabase
+      .from('transactions')
+      .upsert(seedTxs.map(toTransactionRow), { onConflict: 'id', ignoreDuplicates: true });
+  }
+  if (seedNotifs.length > 0) {
+    await supabase
+      .from('notifications')
+      .upsert(seedNotifs.map(toNotificationRow), { onConflict: 'id', ignoreDuplicates: true });
   }
 }
 
-export async function ensureDefaultAnonymousUser(): Promise<DbUser> {
-  const existing =
-    (await findUserById('user_anonymous')) ||
-    (await findUserByEmail('anonymous.umkm@gmail.com'));
-  if (existing) return existing;
+async function ensureAnonymousDemoAssets(targetUserId: string): Promise<void> {
+  await ensureSeedAssetsForUser('user_anonymous', targetUserId);
+}
 
-  const seedAnon = getInitialSeedData().users.find((u) => u.id === 'user_anonymous')!;
-  try {
-    return await createUser(seedAnon);
-  } catch (err: any) {
-    const recovered =
-      (await findUserById('user_anonymous')) ||
-      (await findUserByEmail('anonymous.umkm@gmail.com'));
-    if (recovered) return recovered;
-    throw err;
+export async function ensureDefaultAnonymousUser(): Promise<DbUser> {
+  let anonUser =
+    (await findUserById('user_anonymous')) ||
+    (await findUserByEmail('anonymous@finsight.id'));
+
+  if (!anonUser) {
+    const seedAnon = getInitialSeedData().users.find((u) => u.id === 'user_anonymous')!;
+    try {
+      anonUser = await createUser(seedAnon);
+    } catch (err: any) {
+      const recovered =
+        (await findUserById('user_anonymous')) ||
+        (await findUserByEmail('anonymous@finsight.id'));
+      if (!recovered) throw err;
+      anonUser = recovered;
+    }
   }
+
+  await ensureAnonymousDemoAssets(anonUser.id);
+  return anonUser;
 }
 
 // -----------------------------------------------------------------------------
